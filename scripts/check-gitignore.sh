@@ -66,7 +66,7 @@ must_ignore=(
     "images/upload.png"
     "backend/images/upload.png"
     "backend/greynote"
-    "dist/greynote-server_1.1.0_linux-amd64.tar.gz"
+    "dist/greynote-server_${VERSION}_linux-amd64.tar.gz"
     "frontend/dist/index.html"
     "frontend/node_modules/react/index.js"
     "frontend/coverage/index.html"

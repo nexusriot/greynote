@@ -4,6 +4,12 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      args:
+        # Stamped into the binary and reported by GET /api/version. The VERSION
+        # file is the only place the number lives, so pass it in:
+        #   make docker        (or)        VERSION=$(cat VERSION) docker compose build
+        # Built without it, the server honestly calls itself "dev".
+        VERSION: "${VERSION:-dev}"
     environment:
       # Listen on container port 8080
       ADDR: ":8080"
@@ -11,8 +17,9 @@ services:
       # Persist sqlite in a named volume
       SQLITE_PATH: "/data/notes.db"
 
-      # Allow browser requests from the frontend origin
-      FRONTEND_ORIGIN: "http://localhost:5173"
+      # Only needed when a browser talks to this port directly: the frontend
+      # container proxies /api on its own origin, so the web app is same-origin.
+      FRONTEND_ORIGIN: "http://localhost:35173"
 
       COOKIE_NAME: "notes_session"
       # For local dev over http
@@ -30,6 +37,18 @@ services:
       # grace period before an unreferenced upload is reclaimed (0 = never)
       IMAGE_GC_GRACE_HOURS: "168"
 
+      # failed password checks allowed per caller per window (0 = no limit),
+      # covering both sign-in and share-link passwords
+      LOGIN_RATE_LIMIT: "10"
+      LOGIN_RATE_WINDOW_MINUTES: "15"
+
+      # The web client is served by the frontend container, so every browser
+      # request reaches the backend from that container's address. Without this
+      # they would all share one rate-limit budget. The range is Docker's own
+      # bridge network — see README, "Rate limiting and client addresses",
+      # before widening it.
+      TRUSTED_PROXIES: "172.16.0.0/12"
+
       # admin bootstrap
       ADMIN_EMAIL: "admin@example.com"
       ADMIN_PASSWORD: "supersecret123"
@@ -44,9 +63,8 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
-    environment:
-      # Vite needs this to accept connections from host network
-      - VITE_HOST=0.0.0.0
+    # nginx serving the built bundle and proxying /api to the backend service.
+    # `npm run dev` is for a developer's own machine, not for this image.
     ports:
       - "35173:5173"
     depends_on:

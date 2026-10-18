@@ -14,6 +14,9 @@ import (
 type AuthHandlers struct {
 	DB  *sql.DB
 	Cfg Config
+	// Limiter throttles repeated failed password checks; shared with the share
+	// link handler so one budget covers both ways of guessing.
+	Limiter *failureLimiter
 }
 
 type createUserReq struct {
@@ -26,8 +29,8 @@ type adminFlagReq struct {
 	IsAdmin bool `json:"isAdmin"`
 }
 
-func NewAuthHandlers(db *sql.DB, cfg Config) *AuthHandlers {
-	return &AuthHandlers{DB: db, Cfg: cfg}
+func NewAuthHandlers(db *sql.DB, cfg Config, limiter *failureLimiter) *AuthHandlers {
+	return &AuthHandlers{DB: db, Cfg: cfg, Limiter: limiter}
 }
 
 type authReq struct {
@@ -35,32 +38,18 @@ type authReq struct {
 	Password string `json:"password"`
 }
 
-func (h *AuthHandlers) Register(c *gin.Context) {
-	var req authReq
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "bad json"})
-		return
-	}
-	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
-	if req.Email == "" || len(req.Password) < 6 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "email required, password min 6"})
-		return
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+// decoyHash stands in when no account matches, so a sign-in attempt at an
+// address that does not exist costs the same bcrypt comparison as one that
+// does. It is a hash of a value nothing can supply.
+var decoyHash = func() string {
+	h, err := bcrypt.GenerateFromPassword([]byte("greynote-decoy"), bcrypt.DefaultCost)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "hash error"})
-		return
+		// Only reachable if bcrypt itself is broken; an unparseable hash still
+		// fails every comparison, which is the behaviour we want here.
+		return "$2a$10$invalid"
 	}
-
-	_, err = h.DB.Exec(`INSERT INTO users(email, password_hash, created_at) VALUES(?,?,?)`, req.Email, string(hash), nowRFC3339())
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "user exists or db error"})
-		return
-	}
-
-	c.Status(http.StatusCreated)
-}
+	return string(h)
+}()
 
 func (h *AuthHandlers) Login(c *gin.Context) {
 	var req authReq
@@ -74,13 +63,29 @@ func (h *AuthHandlers) Login(c *gin.Context) {
 		return
 	}
 
+	// Checked before the comparison, not after: the bcrypt call is the expensive
+	// part, and refusing a caller that has already burned its budget is what
+	// keeps a flood of guesses from being a flood of work.
+	key := credentialKey(c)
+	if h.Limiter.refuseIfLimited(c, key) {
+		return
+	}
+
 	var userID int64
 	var passHash string
 	err := h.DB.QueryRow(`SELECT id, password_hash FROM users WHERE email = ?`, req.Email).Scan(&userID, &passHash)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(passHash), []byte(req.Password)) != nil {
+	// An unknown address compares against a throwaway hash rather than bailing
+	// out early, so the reply takes the same work either way and does not say
+	// which addresses have accounts.
+	if err != nil {
+		passHash = decoyHash
+	}
+	if bcrypt.CompareHashAndPassword([]byte(passHash), []byte(req.Password)) != nil || err != nil {
+		h.Limiter.fail(key)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
 	}
+	h.Limiter.succeed(key)
 
 	token, err := randomTokenURLSafe(32)
 	if err != nil {
@@ -88,7 +93,7 @@ func (h *AuthHandlers) Login(c *gin.Context) {
 		return
 	}
 
-	expiresAt := time.Now().UTC().Add(h.Cfg.SessionTTL).Format(time.RFC3339)
+	expiresAt := formatRFC3339(time.Now().Add(h.Cfg.SessionTTL))
 	_, err = h.DB.Exec(
 		`INSERT INTO sessions(user_id, token, expires_at, created_at) VALUES(?,?,?,?)`,
 		userID, token, expiresAt, nowRFC3339(),
@@ -302,7 +307,17 @@ func (h *AuthHandlers) ChangePassword(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "hash error"})
 		return
 	}
-	_, _ = h.DB.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), userID)
+	if _, err := h.DB.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), userID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+		return
+	}
+
+	// Changing a password is what someone does when they think another device
+	// has their account. Leaving those sessions alive makes the gesture useless,
+	// so every session but the one asking is revoked.
+	currentToken, _ := c.Cookie(h.Cfg.CookieName)
+	_, _ = h.DB.Exec(`DELETE FROM sessions WHERE user_id = ? AND token != ?`, userID, currentToken)
+
 	c.Status(http.StatusNoContent)
 }
 
@@ -360,9 +375,12 @@ func (h *AuthHandlers) ListSessions(c *gin.Context) {
 	userID := getUserID(c)
 	currentToken, _ := c.Cookie(h.Cfg.CookieName)
 
+	// Expired rows are dead sessions that nothing has tripped over yet; listing
+	// them tells the user they are signed in somewhere they are not.
 	rows, err := h.DB.Query(
-		`SELECT id, created_at, expires_at, token FROM sessions WHERE user_id = ? ORDER BY created_at DESC`,
-		userID,
+		`SELECT id, created_at, expires_at, token FROM sessions
+		 WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`,
+		userID, nowRFC3339(),
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})

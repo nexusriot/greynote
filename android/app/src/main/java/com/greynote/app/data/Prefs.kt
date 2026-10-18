@@ -19,6 +19,16 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("sync_on_open", true)
         set(v) { sp.edit().putBoolean("sync_on_open", v).apply() }
 
+    /**
+     * The account the last successful /api/me named.
+     *
+     * Kept so a start with no connectivity can still say whose notes these are
+     * instead of throwing the user back to a sign-in screen it cannot complete.
+     */
+    var lastEmail: String
+        get() = sp.getString("last_email", "") ?: ""
+        set(v) { sp.edit().putString("last_email", v).apply() }
+
     var lastSyncAt: String
         get() = sp.getString("last_sync", "") ?: ""
         set(v) { sp.edit().putString("last_sync", v).apply() }

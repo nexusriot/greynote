@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
 import { apiFetch } from "./api";
+import { clearAllDrafts } from "./drafts";
 
 const AuthCtx = createContext(null);
 
@@ -27,8 +28,15 @@ export function AuthProvider({ children }) {
     }
 
     async function logout() {
-        await apiFetch("/api/logout", { method: "POST" });
-        setMe(null);
+        // Before the request, not after: if the call fails the session is being
+        // abandoned anyway, and leaving unsaved drafts behind on a browser
+        // someone else may use next is the thing worth avoiding.
+        clearAllDrafts();
+        try {
+            await apiFetch("/api/logout", { method: "POST" });
+        } finally {
+            setMe(null);
+        }
     }
 
     useEffect(() => {

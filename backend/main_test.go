@@ -29,10 +29,11 @@ func TestMain(m *testing.M) {
 // testEnv is a full server (router + database) backed by a temporary file, so
 // tests exercise the same routes and middleware production uses.
 type testEnv struct {
-	t      *testing.T
-	DB     *sql.DB
-	Router *gin.Engine
-	Cfg    Config
+	t       *testing.T
+	DB      *sql.DB
+	Router  *gin.Engine
+	Cfg     Config
+	Limiter *failureLimiter
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -62,6 +63,8 @@ func newTestEnvWithConfig(t *testing.T, customise func(*Config)) *testEnv {
 		TrashRetention:  30 * 24 * time.Hour,
 		MaxNoteVersions: 50,
 		ImageGCGrace:    7 * 24 * time.Hour,
+		LoginRateLimit:  10,
+		LoginRateWindow: 15 * time.Minute,
 	}
 	customise(&cfg)
 	if err := os.MkdirAll(cfg.ImagesDir, 0755); err != nil {
@@ -78,7 +81,8 @@ func newTestEnvWithConfig(t *testing.T, customise func(*Config)) *testEnv {
 		t.Fatal(err)
 	}
 
-	return &testEnv{t: t, DB: db, Router: buildRouter(db, cfg), Cfg: cfg}
+	limiter := newFailureLimiter(cfg.LoginRateLimit, cfg.LoginRateWindow)
+	return &testEnv{t: t, DB: db, Router: buildRouter(db, cfg, limiter), Cfg: cfg, Limiter: limiter}
 }
 
 // request runs a call and hands back the raw recorder, for tests that care
@@ -130,6 +134,8 @@ type response struct {
 	t    *testing.T
 	Code int
 	Body []byte
+	// Header is set by the helpers that care about one; the rest leave it nil.
+	Header http.Header
 }
 
 func (r *response) decode(v any) {

@@ -134,6 +134,12 @@ fun NavGraph(pending: PendingAction? = null, onPendingHandled: () -> Unit = {}) 
                 onOpenShared = { nav.navigate(SHARED) },
                 // Closing the account leaves nothing to come back to.
                 onAccountClosed = { nav.navigate(LOGIN) { popUpTo(0) { inclusive = true } } },
+                // The new server decides whether this device is signed in, so
+                // ask it before deciding what the login screen should show.
+                onServerChanged = {
+                    authVm.refreshAuth()
+                    nav.navigate(LOGIN) { popUpTo(0) { inclusive = true } }
+                },
             )
         }
         composable(SESSIONS) {

@@ -156,11 +156,20 @@ func applyTagMapping(db *sql.DB, userID int64, names []string, fn func([]string)
 	if err != nil {
 		return 0, err
 	}
-	for noteID, current := range affected {
-		next := fn(normalizeTags(current))
-		if _, err := setNoteTags(db, userID, noteID, strings.Join(next, ",")); err != nil {
-			return 0, err
+	// One transaction for the lot: each note's tag rewrite is a delete followed
+	// by an insert, and a concurrent save of the same note must not land between
+	// the two.
+	err = withTx(db, func(tx *sql.Tx) error {
+		for noteID, current := range affected {
+			next := fn(normalizeTags(current))
+			if _, err := setNoteTags(tx, userID, noteID, strings.Join(next, ",")); err != nil {
+				return err
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 	return len(affected), nil
 }

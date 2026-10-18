@@ -306,7 +306,7 @@ class ApiClient {
         const boundary = `----greynote${crypto.randomBytes(12).toString("hex")}`;
         const head = Buffer.from(
             `--${boundary}\r\n` +
-            `Content-Disposition: form-data; name="${field}"; filename="${filename}"\r\n` +
+            `Content-Disposition: form-data; name="${field}"; filename="${headerValue(filename)}"\r\n` +
             `Content-Type: ${contentType || "application/octet-stream"}\r\n\r\n`,
         );
         const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
@@ -393,6 +393,19 @@ class ApiClient {
     }
 }
 
+/**
+ * Makes a value safe to put inside a quoted multipart header parameter.
+ *
+ * The name comes from a file on disk, which can hold a quote or a newline — and
+ * a newline in a header ends it, so the rest of the name would be read as
+ * headers of its own.
+ */
+function headerValue(value) {
+    return String(value ?? "file")
+        .replace(/[\r\n]+/g, " ")
+        .replace(/"/g, "'");
+}
+
 function trimBase(url) {
     return (url || "").trim().replace(/\/+$/, "");
 }
@@ -411,4 +424,4 @@ function friendlyNetworkError(err) {
     }
 }
 
-module.exports = { ApiClient, ApiError };
+module.exports = { ApiClient, ApiError, headerValue };

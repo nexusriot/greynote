@@ -69,11 +69,12 @@ func (h *NotesHandlers) RestoreNote(c *gin.Context) {
 		return
 	}
 
-	if err := reindexNote(h.DB, id); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
-		return
-	}
-	if err := resolveUserLinks(h.DB, userID); err != nil {
+	if err := withTx(h.DB, func(tx *sql.Tx) error {
+		if err := reindexNote(tx, id); err != nil {
+			return err
+		}
+		return resolveUserLinks(tx, userID)
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 		return
 	}
@@ -145,15 +146,17 @@ func trashedNoteIDs(db *sql.DB, userID int64) ([]int64, error) {
 // note_tags and note_links go with the cascade; the search index and the tag
 // list do not.
 func afterPurge(db *sql.DB, userID int64, ids []int64) error {
-	for _, id := range ids {
-		if err := deindexNote(db, id); err != nil {
+	return withTx(db, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			if err := deindexNote(tx, id); err != nil {
+				return err
+			}
+		}
+		if err := pruneOrphanTags(tx, userID); err != nil {
 			return err
 		}
-	}
-	if err := pruneOrphanTags(db, userID); err != nil {
-		return err
-	}
-	return resolveUserLinks(db, userID)
+		return resolveUserLinks(tx, userID)
+	})
 }
 
 // purgeExpiredTrash hard-deletes notes that have sat in the trash longer than

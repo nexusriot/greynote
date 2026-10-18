@@ -37,9 +37,21 @@ function registerIpc({ api, store, getWindow, onAuthChange = () => {} }) {
 
     handle("settings:set", values => {
         if (typeof values.serverUrl === "string") {
-            const url = values.serverUrl.trim().replace(/\/+$/, "");
+            const url = normaliseServerUrl(values.serverUrl);
+            const moved = serverMoved(store.get("serverUrl"), url);
             store.set("serverUrl", url);
             api.setBaseUrl(url);
+            if (moved) {
+                // The session cookie belongs to the server that issued it.
+                // Carrying it to the next address would hand a valid token for
+                // the real server to whatever host was typed in — a slip or a
+                // hostile one. The cached notes go with it: they are the other
+                // server's content.
+                api.setCookie(null);
+                store.set("cookie", null);
+                store.clearCache();
+                onAuthChange(false);
+            }
         }
         for (const key of ["theme", "quickCaptureShortcut", "startMinimised"]) {
             if (values[key] !== undefined) store.set(key, values[key]);
@@ -222,6 +234,22 @@ function registerIpc({ api, store, getWindow, onAuthChange = () => {} }) {
     });
 }
 
+/** Canonical form of a server address, for storing and for comparing. */
+function normaliseServerUrl(value) {
+    return String(value ?? "").trim().replace(/\/+$/, "");
+}
+
+/**
+ * Whether the app is being pointed at a different server.
+ *
+ * Compared in canonical form on both sides: a trailing slash alone is not a
+ * different server, and treating it as one would sign the user out and throw
+ * the cached notes away for nothing.
+ */
+function serverMoved(from, to) {
+    return normaliseServerUrl(from) !== normaliseServerUrl(to);
+}
+
 /** Accepts a whole share URL as readily as a bare token. */
 function shareToken(value) {
     const text = String(value ?? "").trim();
@@ -238,4 +266,4 @@ function imageType(file) {
     }
 }
 
-module.exports = { registerIpc, shareToken };
+module.exports = { registerIpc, shareToken, normaliseServerUrl, serverMoved };

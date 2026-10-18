@@ -23,13 +23,45 @@ const (
 	// note is held in memory until the transaction runs, so cap the totals too.
 	importMaxTotalBytes = 64 * 1024 * 1024
 	importMaxEntries    = 5000
+	// An archive full of entries GreyNote will not take still produces one skip
+	// note each; past this the response is more noise than explanation.
+	importMaxSkipped = 200
 )
+
+// skipList collects import skips but stops growing past a cap, so a zip with a
+// million junk entries cannot turn into a million-element JSON response.
+type skipList struct {
+	out   []importSkip
+	max   int
+	extra int
+}
+
+func newSkipList(max int) *skipList { return &skipList{out: []importSkip{}, max: max} }
+
+func (s *skipList) add(skip importSkip) {
+	if len(s.out) < s.max {
+		s.out = append(s.out, skip)
+		return
+	}
+	s.extra++
+}
+
+func (s *skipList) items() []importSkip {
+	if s.extra > 0 {
+		return append(s.out, importSkip{
+			Name:   fmt.Sprintf("%d more", s.extra),
+			Reason: "further skipped entries not listed",
+		})
+	}
+	return s.out
+}
 
 // frontMatter is the YAML header GreyNote understands on imported markdown.
 // Every field is optional; unknown keys are ignored.
 type frontMatter struct {
 	Title     string `yaml:"title"`
 	Tags      any    `yaml:"tags"`
+	Folder    string `yaml:"folder"`
 	Pinned    bool   `yaml:"pinned"`
 	Created   string `yaml:"created"`
 	CreatedAt string `yaml:"created_at"`
@@ -41,6 +73,7 @@ type importedNote struct {
 	Title     string
 	Content   string
 	Tags      string
+	Folder    string
 	IsPinned  bool
 	CreatedAt string
 	UpdatedAt string
@@ -156,6 +189,7 @@ func parseImportedNote(name, text string) (importedNote, error) {
 		Title:     strings.TrimSpace(title),
 		Content:   strings.TrimRight(body, "\n"),
 		Tags:      tagsFromFrontMatter(fm.Tags),
+		Folder:    normalizeFolder(fm.Folder),
 		IsPinned:  fm.Pinned,
 		CreatedAt: created,
 		UpdatedAt: updated,
@@ -199,55 +233,55 @@ func collectImportEntries(filename string, data []byte) ([]importedNote, []impor
 	}
 
 	notes := []importedNote{}
-	skipped := []importSkip{}
+	skipped := newSkipList(importMaxSkipped)
 	totalBytes := 0
 	for _, f := range zr.File {
 		name := f.Name
 		if len(notes) >= importMaxEntries {
-			skipped = append(skipped, importSkip{Name: name, Reason: "archive holds too many notes (max 5000)"})
+			skipped.add(importSkip{Name: name, Reason: "archive holds too many notes (max 5000)"})
 			continue
 		}
 		if totalBytes >= importMaxTotalBytes {
-			skipped = append(skipped, importSkip{Name: name, Reason: "archive contents exceed 64 MB"})
+			skipped.add(importSkip{Name: name, Reason: "archive contents exceed 64 MB"})
 			continue
 		}
 		if f.FileInfo().IsDir() || strings.HasPrefix(name, "__MACOSX/") || strings.HasPrefix(path.Base(name), ".") {
 			continue
 		}
 		if !isMarkdownName(name) {
-			skipped = append(skipped, importSkip{Name: name, Reason: "not a markdown file"})
+			skipped.add(importSkip{Name: name, Reason: "not a markdown file"})
 			continue
 		}
 		if f.UncompressedSize64 > importMaxEntryBytes {
-			skipped = append(skipped, importSkip{Name: name, Reason: "file too large (max 2 MB)"})
+			skipped.add(importSkip{Name: name, Reason: "file too large (max 2 MB)"})
 			continue
 		}
 
 		rc, err := f.Open()
 		if err != nil {
-			skipped = append(skipped, importSkip{Name: name, Reason: "could not read entry"})
+			skipped.add(importSkip{Name: name, Reason: "could not read entry"})
 			continue
 		}
 		body, err := io.ReadAll(io.LimitReader(rc, importMaxEntryBytes+1))
 		rc.Close()
 		if err != nil {
-			skipped = append(skipped, importSkip{Name: name, Reason: "could not read entry"})
+			skipped.add(importSkip{Name: name, Reason: "could not read entry"})
 			continue
 		}
 		if len(body) > importMaxEntryBytes {
-			skipped = append(skipped, importSkip{Name: name, Reason: "file too large (max 2 MB)"})
+			skipped.add(importSkip{Name: name, Reason: "file too large (max 2 MB)"})
 			continue
 		}
 		totalBytes += len(body)
 
 		note, err := parseImportedNote(name, string(body))
 		if err != nil {
-			skipped = append(skipped, importSkip{Name: name, Reason: err.Error()})
+			skipped.add(importSkip{Name: name, Reason: err.Error()})
 			continue
 		}
 		notes = append(notes, note)
 	}
-	return notes, skipped, nil
+	return notes, skipped.items(), nil
 }
 
 // insertImportedNotes writes parsed notes for a user, skipping ones that already
@@ -277,9 +311,9 @@ func insertImportedNotes(db *sql.DB, userID int64, notes []importedNote) (int, [
 			isPinned = 1
 		}
 		res, err := tx.Exec(
-			`INSERT INTO notes(user_id, title, content, tags, is_pinned, created_at, updated_at)
-			 VALUES(?,?,?,?,?,?,?)`,
-			userID, n.Title, n.Content, "", isPinned, n.CreatedAt, n.UpdatedAt)
+			`INSERT INTO notes(user_id, title, content, tags, folder, is_pinned, created_at, updated_at)
+			 VALUES(?,?,?,?,?,?,?,?)`,
+			userID, n.Title, n.Content, "", n.Folder, isPinned, n.CreatedAt, n.UpdatedAt)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -311,8 +345,16 @@ func insertImportedNotes(db *sql.DB, userID int64, notes []importedNote) (int, [
 func (h *NotesHandlers) Import(c *gin.Context) {
 	userID := getUserID(c)
 
+	// Bound the request body before Go spools it: header.Size is only known
+	// once the whole upload has already been read to memory and disk.
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, importMaxUploadBytes+64*1024)
+
 	file, header, err := c.Request.FormFile("file")
 	if err != nil {
+		if isBodyTooLarge(err) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "file too large (max 20 MB)"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no file provided"})
 		return
 	}

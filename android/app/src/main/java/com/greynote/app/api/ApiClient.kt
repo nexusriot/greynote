@@ -48,6 +48,18 @@ object ApiClient {
         }
 
     fun clearSession() = cookieJar.clearAll()
+
+    /**
+     * Whether a session cookie for the configured server is still on hand.
+     *
+     * Asked when /api/me could not be reached at all: a stored, unexpired
+     * cookie is the difference between "this device is signed out" and "this
+     * device cannot see the server right now".
+     */
+    fun hasStoredSession(): Boolean {
+        val url = _baseUrl.toHttpUrlOrNull() ?: return false
+        return cookieJar.loadForRequest(url).isNotEmpty()
+    }
 }
 
 /**

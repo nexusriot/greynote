@@ -42,7 +42,7 @@ class SessionsViewModel : ViewModel() {
                     )
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(loading = false, error = e.message ?: "This needs a connection") }
+                _state.update { it.copy(loading = false, error = friendlyNetworkError(e.message)) }
             }
         }
     }
@@ -66,7 +66,7 @@ class SessionsViewModel : ViewModel() {
                 _state.update { it.copy(message = "Session revoked") }
                 load()
             } catch (e: Exception) {
-                _state.update { it.copy(error = e.message ?: "This needs a connection") }
+                _state.update { it.copy(error = friendlyNetworkError(e.message)) }
             }
         }
     }
@@ -104,7 +104,7 @@ class AdminUsersViewModel : ViewModel() {
                     )
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(loading = false, error = e.message ?: "This needs a connection") }
+                _state.update { it.copy(loading = false, error = friendlyNetworkError(e.message)) }
             }
         }
     }
@@ -140,7 +140,7 @@ class AdminUsersViewModel : ViewModel() {
                     _state.update { it.copy(busy = false, error = serverMessage(res) ?: "That did not work (${res.code()})") }
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(busy = false, error = e.message ?: "This needs a connection") }
+                _state.update { it.copy(busy = false, error = friendlyNetworkError(e.message)) }
             }
         }
     }
@@ -187,12 +187,21 @@ class SharedNoteViewModel : ViewModel() {
                     res.code() == 410 -> _state.update {
                         it.copy(loading = false, note = null, error = "That link has expired")
                     }
+                    // Too many wrong passwords, here or from anyone else holding
+                    // the link. The password box stays so the attempt can be
+                    // repeated once the server lets it through again.
+                    res.code() == 429 -> _state.update {
+                        it.copy(
+                            loading = false, note = null, needsPassword = true,
+                            error = serverMessage(res) ?: "Too many attempts — wait a few minutes",
+                        )
+                    }
                     else -> _state.update {
                         it.copy(loading = false, note = null, error = "No shared note answers that link")
                     }
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(loading = false, error = e.message ?: "This needs a connection") }
+                _state.update { it.copy(loading = false, error = friendlyNetworkError(e.message)) }
             }
         }
     }

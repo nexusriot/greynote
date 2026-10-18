@@ -2,6 +2,7 @@
 
 const { app, BrowserWindow, Menu, Tray, globalShortcut, nativeImage, shell } = require("electron");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const { ApiClient } = require("./api");
 const { Store } = require("./store");
 const { registerIpc } = require("./ipc");
@@ -32,6 +33,7 @@ function createWindow() {
         },
     });
 
+    const pageUrl = pathToFileURL(path.join(__dirname, "..", "renderer", "index.html")).href;
     mainWindow.loadFile(path.join(__dirname, "..", "renderer", "index.html"));
 
     mainWindow.once("ready-to-show", () => {
@@ -52,6 +54,18 @@ function createWindow() {
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
         if (/^https?:\/\//i.test(url)) shell.openExternal(url);
         return { action: "deny" };
+    });
+
+    // The window only ever shows the bundled page. The renderer is sandboxed,
+    // but the preload bridge belongs to the webContents, not to the document,
+    // so anything that managed to navigate this window would inherit
+    // window.greynote — every note, the account, the admin endpoints. Note
+    // bodies are user content and the preview is full of links, so the guard
+    // lives here rather than relying on the preview alone to intercept them.
+    mainWindow.webContents.on("will-navigate", (event, url) => {
+        if (url === pageUrl) return;
+        event.preventDefault();
+        if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     });
 
     return mainWindow;

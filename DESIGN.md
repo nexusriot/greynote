@@ -2,7 +2,7 @@
 
 ## Overview
 
-GreyNote is a self-hosted note-taking app built for simplicity and self-containment. The deployment is two Docker containers — a Go HTTP server and a Vite dev server — and all persistent state lives in a single SQLite file. No external services, no message queues, no caches. Two further clients, an Electron desktop app and a native Android app, are separate front ends over the same REST API; see *Client parity*.
+GreyNote is a self-hosted note-taking app built for simplicity and self-containment. The deployment is two Docker containers — a Go HTTP server and an nginx serving the built web client — and all persistent state lives in a single SQLite file. No external services, no message queues, no caches. Two further clients, an Electron desktop app and a native Android app, are separate front ends over the same REST API; see *Client parity*.
 
 ---
 
@@ -17,9 +17,9 @@ Browser
   └── All other requests
         │
         ▼
-   Vite dev server (port 5173)
+   nginx (port 5173)
         │
-        ├── Static assets (HTML/JS/CSS) → served by Vite
+        ├── Static assets (HTML/JS/CSS) → the built bundle
         │
         └── /api/* requests ──── proxied ──────────────► Go backend (port 8080)
                                                           │
@@ -27,11 +27,17 @@ Browser
                                                               Images dir (/data/images/)
 ```
 
-The Vite server proxies `/api` and `/health` to the backend via Docker's internal network (`http://backend:8080`). The browser only ever sees one origin (`:5173`), so cookies and CORS are straightforward.
+nginx proxies `/api` and `/health` to the backend via Docker's internal network (`http://backend:8080`), and serves `index.html` for anything that is not a file so the app's own routes (`/notes/12`, `/share/<token>`) survive a reload. The browser only ever sees one origin (`:5173`), so cookies and CORS are straightforward.
 
-### Why a dev server in production?
+### Why a built bundle, not the dev server
 
-Vite is used as the production server for simplicity — no separate build step, no nginx. The trade-off is a larger frontend container image and slightly slower initial module resolution; acceptable for a self-hosted single-user or small-team app.
+Earlier images ran `vite dev` and skipped the build step. A dev server is not a
+production server: it serves the sources and their maps, exposes a file-system
+endpoint for module resolution, and its host check — the thing standing between
+a local server and any web page that can resolve a name to 127.0.0.1 — had been
+switched off wholesale with `allowedHosts: true` so the container would answer
+on whatever hostname it was reached by. The build step costs one layer at image
+build time and removes all of that.
 
 ---
 
@@ -40,7 +46,8 @@ Vite is used as the production server for simplicity — no separate build step,
 ```
 backend/
   main.go              — Config, main, buildRouter (complete route table)
-  db.go                — Schema DDL, additive migrations, backfills, time helpers
+  db.go                — Schema DDL, additive migrations, backfills, time helpers,
+                         withTx, meta key/value accessors
   middleware.go        — CORSMiddleware, AuthRequired, getUserID
   admin_middleware.go  — AdminRequired
   admin_bootstrap.go   — ensureAdminUser (idempotent, runs on every startup)
@@ -50,7 +57,8 @@ backend/
                          ListVersions, GetVersion, CreateOrEnableShare,
                          DisableShare, SetSharePassword, SetShareExpiry,
                          ExportZip, Stats, GetShared
-  search.go            — FTS5 index maintenance, query building, LIKE fallback
+  search.go            — FTS5 index maintenance, startup rebuild decision,
+                         query building, LIKE fallback
   folders.go           — folder path normalisation, tree, move/rename
   templates.go         — templates, placeholder expansion, daily notes
   images_gc.go         — reference scan + unreferenced-upload sweeper
@@ -59,6 +67,8 @@ backend/
   trash.go             — ListTrash, RestoreNote, PurgeNote, EmptyTrash, sweeper
   import_handlers.go   — Import (.md / .zip, YAML front matter)
   images_handlers.go   — Upload, Serve
+  ratelimit.go         — failed-credential limiter shared by login and shares
+  sessions_gc.go       — expired-session sweeper
   *_test.go            — handler-level tests against a temporary database
   Makefile             — build/test/vet with the sqlite_fts5 tag
 
@@ -71,6 +81,7 @@ frontend/src/
   markdown.js          — task toggling, heading extraction, slugs
   editor.js            — toolbar transforms, list continuation, indentation
   diff.js              — line diff (LCS) for version history
+  drafts.js            — unsaved editor drafts: per-account keys, restore decision
   version.js           — the About line; __APP_VERSION__ is stamped in at build time
   components/
     CommandPalette.jsx — Ctrl+K overlay: fuzzy search notes, keyboard nav
@@ -94,9 +105,10 @@ frontend/src/
     Settings.jsx       — Change password, delete account
     Stats.jsx          — Aggregate stats + SVG bar chart + tag usage chart
     AdminUsers.jsx     — Admin user management
-    Register.jsx       — dead: no route renders it, and the server registers no
-                         /api/register route (accounts are created by an admin)
     *.test.js          — pure logic only (wiki links, markdown, editor, diff)
+
+    (There is no Register page and no POST /api/register handler: accounts are
+    created by an admin. Both used to exist as unreachable code.)
 
 android/app/src/main/java/com/greynote/app/
   MainActivity.kt      — Compose entry point; hands a PendingAction to NavGraph
@@ -248,6 +260,17 @@ that note appears.
 | `title` / `content` / `tags` / `folder` | TEXT NOT NULL | may contain `{{placeholders}}` |
 | `is_daily` | INTEGER NOT NULL DEFAULT 0 | at most one per user; setting it clears the others |
 | `created_at` / `updated_at` | TEXT NOT NULL | RFC3339 UTC |
+
+### `meta`
+
+| Column | Type | Notes |
+|---|---|---|
+| `key` | TEXT PRIMARY KEY | |
+| `value` | TEXT NOT NULL | |
+
+Bookkeeping that belongs to the database rather than to any user. Currently one
+row, `search_index_version`, which says which build of the search index the
+stored one is — see *Full-text search → What happens at startup*.
 
 ### `notes_fts`
 
@@ -511,10 +534,12 @@ table says so rather than implying parity that is not there.
 ### Login flow
 
 1. Client POSTs `{email, password}` to `/api/login`
-2. Server verifies bcrypt hash
-3. Server generates a 32-byte random token (base64url), inserts a `sessions` row with `expires_at = now + SESSION_TTL_HOURS`
-4. Server sets an `HttpOnly, SameSite=Lax` cookie (`Secure` if `COOKIE_SECURE=1`)
-5. All subsequent requests carry the cookie automatically
+2. Server checks the caller's rate-limit budget — 429 with `Retry-After` if it is spent, *before* the bcrypt comparison, since that comparison is the expensive part a flood of guesses is really spending
+3. Server verifies bcrypt hash. An address with no account is compared against a decoy hash rather than refused early, so the reply costs the same either way and does not reveal which addresses have accounts
+4. A failure charges the budget; a success clears it
+5. Server generates a 32-byte random token (base64url), inserts a `sessions` row with `expires_at = now + SESSION_TTL_HOURS`
+6. Server sets an `HttpOnly, SameSite=Lax` cookie (`Secure` if `COOKIE_SECURE=1`)
+7. All subsequent requests carry the cookie automatically
 
 ### Per-request validation (`AuthRequired` middleware)
 
@@ -526,6 +551,47 @@ table says so rather than implying parity that is not there.
 ### Password storage
 
 bcrypt at default cost (10 rounds). No plaintext passwords are ever stored or logged.
+
+### Rate limiting (`ratelimit.go`)
+
+One in-process `failureLimiter` is shared by `/api/login` and the share-link
+password check. It counts *failures*, not requests: a correct password costs
+nothing and clears the key, so a person who mistypes twice is never slowed.
+After `LOGIN_RATE_LIMIT` failures inside `LOGIN_RATE_WINDOW_MINUTES` the key is
+refused until that window ends.
+
+Two keys are in play. `cred:<client ip>` is the caller's budget, shared between
+sign-in and share passwords because both are a password guess at this server.
+`share:<token>` is the link's own, because a share token is meant to be handed
+around — guesses at one note arrive from many addresses, and an address-only
+limit would let a spread-out guess through. A share-password check draws on
+both; whichever is spent first refuses the request.
+
+The window runs from the first failure of a run rather than the most recent, so
+a slow drip of guesses cannot keep pushing the deadline out of reach. The map is
+capped at `maxLimiterKeys` entries and swept on a ticker, so a spray from a wide
+address range cannot grow it without end.
+
+In-process and per-instance on purpose: GreyNote is one binary over one SQLite
+file, and a shared store would be the only part of the deployment needing
+coordination.
+
+**What "one caller" means.** Gin believes `X-Forwarded-For` from any peer by
+default, which would let a caller mint a fresh budget per guess just by varying
+a header. `buildRouter` calls `SetTrustedProxies(cfg.TrustedProxies)`, empty by
+default, so the client address is the socket's own unless a deployment names the
+networks it sits behind. The compose file sets `TRUSTED_PROXIES` to Docker's
+bridge range, because the web client reaches the backend through the nginx
+container and every visitor would otherwise share one budget.
+
+Gin reads the forwarded list right to left and returns the first address outside
+the trusted set, falling back to the leftmost. That last part is the sharp edge:
+where everything to the right of a visitor-supplied address is trusted — a
+request reaching nginx from the Docker host, for instance — the value the
+visitor wrote is the one that comes back. `frontend/nginx.conf` therefore sets
+`X-Forwarded-For` to `$remote_addr` instead of appending to it, so nothing a
+visitor sends is ever in the list. README → *Rate limiting and client addresses*
+has the trade-off in full.
 
 ### Admin bootstrap
 
@@ -562,6 +628,18 @@ written back through `setNoteTags` — the same path a normal save takes.
 Filtering by tag is a server-side `EXISTS` per tag, so `?tag=work,urgent` means
 "has both".
 
+Anything that *counts* tags counts from the join table, not from the cache
+beside it. `GET /api/tags` and the tag chart in `GET /api/notes/stats` are two
+views of one question, and the statistics page used to answer it by splitting
+`notes.tags` in Go — a second implementation that could only ever agree with
+the first by coincidence. Both now group over `note_tags`.
+
+The chart's order is part of its correctness: counts descending, then name, so
+tied tags do not reshuffle between refreshes and the cut at `statsMaxTags` is
+settled rather than whichever twenty a map happened to yield. Tags carried only
+by trashed notes are left out of the chart; `GET /api/tags` still lists them,
+with a count of zero, because the tag manager is where you go to clean them up.
+
 ### Pinning
 
 `is_pinned` is a single integer column. The list query orders by `is_pinned DESC, updated_at DESC`, so pinned notes always appear first without any client-side sorting.
@@ -574,6 +652,15 @@ flattened) and an empty `content`; `?full=1` restores the old behaviour and is
 what the Android client uses to fill its offline cache. Paging is `?limit` and
 `?offset` with the unpaged count in `X-Total-Count`, which keeps the response a
 plain array — older clients that ignore both keep working.
+
+The order is `is_pinned DESC, updated_at DESC, id DESC`. The id is not
+decoration: paging is a sequence of separate queries, and notes sharing an
+`updated_at` — a whole imported archive, say — have no defined order without a
+unique tiebreaker, so a page boundary can return one note twice and never show
+another. The web list would show a duplicate; the Android sync, which treats a
+note the listing did not mention as deleted on the server, would remove it from
+the device. It now also refuses to run that sweep unless the rows it collected
+match `X-Total-Count`.
 
 ### Folders
 
@@ -632,8 +719,47 @@ The `sqlite_fts5` build tag is required for FTS5 in go-sqlite3. If the virtual
 table cannot be created, `ftsEnabled` stays false and search falls back to a
 LIKE scan with an equivalent hand-built snippet — same JSON, same highlighting,
 no ranking. Every write path (`create`, `update`, `setNoteTags`, trash,
-restore, purge, import) calls `reindexNote`/`deindexNote`, so the index never
-drifts from the table.
+restore, purge, import) calls `reindexNote`/`deindexNote` inside the same
+transaction as the write itself, so the index never drifts from the table while
+the server is running.
+
+#### What happens at startup
+
+`initSearch` runs before the server accepts anything, so what it does there is
+time nobody can use the app.
+
+It asks one question: can the stored index be used as it is? Two things have to
+hold. `meta.search_index_version` must match `searchIndexVersion` in the code —
+a changed tokenizer or a new indexed column makes what is stored the wrong
+shape however complete it looks, and bumping that constant is how a change like
+that reaches existing databases. And the index must agree with the notes table
+on how many live notes there are, which is what catches an index left short by
+an older build or by a crash between two writes.
+
+If both hold, startup touches nothing. Otherwise it rebuilds, in one
+transaction and two statements:
+
+```sql
+DELETE FROM notes_fts;
+INSERT INTO notes_fts(rowid, title, content, tags)
+SELECT id, title, content, tags FROM notes WHERE deleted_at IS NULL;
+```
+
+The version row is written in that same transaction, so a rebuild that dies
+half-way leaves the database marked as needing one rather than claiming to be
+current with half an index.
+
+This used to be a row-by-row affair: an anti-join to find notes missing from
+the index, then `reindexNote` for each one — three statements and its own
+transaction per note. On a library of 20,000 notes, filling an empty index took
+**3.0 s**; it now takes **35 ms**. The no-op restart, which was two anti-join
+queries over both tables, went from 11 ms to 2 ms — small either way, but it
+was growing with the library and it ran before the first request.
+
+Comparing counts rather than rows is deliberately coarse: it notices rows
+missing or left over, not a row whose text is stale. Stale text would mean a
+write that updated the note but not its index, which the shared transaction
+rules out.
 
 ### Trash
 
@@ -674,23 +800,42 @@ Timestamps are RFC3339 with millisecond precision, and `nextVersionStamp`
 guarantees a save's new stamp differs from the previous one, so two saves in the
 same millisecond can still be told apart.
 
+The check is part of the write, not a step before it: the base version goes into
+the `UPDATE`'s own `WHERE` clause, so when two saves race, SQLite serialises
+them and the loser matches no rows. That whole save — the note row, the version
+snapshot, the tags, the links and the search-index row — runs in one
+transaction, which is what stops a half-applied save: a note whose text was
+written but whose index row was not would stay findable under its old wording.
+A `WHERE` that matched nothing rolls the transaction back and becomes the 409.
+
+Running those derived writes together matters for a second reason. Refreshing a
+note's index row is a delete followed by an insert; each statement is atomic,
+the pair is not, and two saves of one note on two pooled connections used to
+interleave them — the second insert colliding with the row the first had just
+put back, and the save failing with a database error. The DSN therefore also
+sets `_txlock=immediate`, so a transaction takes the write lock when it opens
+rather than when it first writes: SQLite cannot make a read-then-write
+transaction wait, and would fail it outright instead of queueing it.
+
 ### Import
 
 `POST /api/notes/import` accepts one `.md`/`.markdown`/`.txt` file or a `.zip`
 of them (20 MB per upload, 2 MB per entry, and 64 MB / 5000 notes per archive
 once decompressed — a small archive can otherwise expand into an enormous one). Each file is parsed as optional YAML
-front matter (`title`, `tags` as a list or comma string, `pinned`, `created`
-/`created_at`, `updated`/`updated_at`) plus a body. The title falls back to a
+front matter (`title`, `tags` as a list or comma string, `folder`, `pinned`,
+`created`/`created_at`, `updated`/`updated_at`) plus a body. The title falls back to a
 leading `# heading` — which is then dropped from the body — and then to the file
 name.
 
 The whole import runs in one transaction. A note whose title and body already
 exist is skipped rather than duplicated, so re-importing an archive is a no-op.
+Entries GreyNote will not take are reported back as skips, up to a cap: an
+archive of a million junk files should not turn into a million-line response.
 Tags and links are indexed as the notes are inserted, and the link graph is
 resolved once at the end.
 
 Export writes the matching format: YAML front matter followed by the body, so
-export → import round-trips titles, tags, pin state and timestamps.
+export → import round-trips titles, tags, folders, pin state and timestamps.
 
 ### Editing
 
@@ -723,11 +868,45 @@ of mermaid only loads for a note that actually contains a diagram.
 
 ### Auto-save draft
 
-The editor debounces writes to `localStorage` at 2 seconds after any change. Key: `greynote-draft-{noteId}`. On load, if a draft exists with a newer `updatedAt` than the server version, the user is prompted to restore it. Drafts are cleared on successful save or explicit discard.
+The editor debounces writes to `localStorage` at 2 seconds after any change.
+`frontend/src/drafts.js` owns the storage and the decision; the editor just
+calls it. Drafts are cleared on a successful save, on an explicit discard, when
+the note is trashed, and — all of them, whichever account wrote them — on
+sign-out.
+
+**Key: `greynote-draft-{userId}-{noteId}`.** localStorage belongs to the origin
+rather than to the session, so a key of the note id alone meant the draft one
+person left on note 7 was offered to whoever signed in next and opened *their*
+note 7 — a different note with the same number.
+
+**The draft records the note version it was taken from**, not the time it was
+written. `draftStatus(draft, note)` compares that recorded `baseUpdatedAt`
+against the note's current `updatedAt` and returns one of three answers:
+
+| Answer | When | What the editor does |
+|---|---|---|
+| `none` | no draft, or nothing in it the note does not already say | loads the note, clears the draft |
+| `restore` | the draft was taken from the note as it still stands | offers it; restoring keeps the current version |
+| `diverged` | the note has changed elsewhere since the draft was taken | offers it, saying so; restoring keeps the version the draft was based on |
+
+Restoring a diverged draft deliberately holds the *stale* `updatedAt`, so the
+first save meets the ordinary `If-Match` check, comes back 409, and the user
+gets the conflict panel with both copies — rather than silently overwriting
+whatever the other device wrote.
+
+The earlier test was `draft.updatedAt > note.updatedAt`, comparing a stamp the
+browser wrote against one the server wrote. That asks whose clock is further
+ahead: a laptop a few minutes slow lost the comparison, and its drafts were
+deleted without ever being offered.
 
 ### Bulk export (ZIP)
 
-`ExportZip` streams the response directly — it creates a `zip.Writer` wrapping `gin.Context.Writer` and writes notes one by one without buffering the full ZIP in memory. Filenames are sanitised (path-separator characters replaced with `_`, max 100 chars) and de-duplicated with `(N)` suffixes. Each file carries YAML front matter; `yamlScalar` quotes values that plain YAML would misread.
+`ExportZip` streams the response directly — it creates a `zip.Writer` wrapping `gin.Context.Writer` and writes notes one by one without buffering the full ZIP in memory. Filenames are sanitised (path-separator characters replaced with `_`, max 100 runes — counted in runes, because cutting at a byte offset can land inside a character and leave invalid UTF-8 in the archive) and de-duplicated with `(N)` suffixes. Each file carries YAML front matter; `yamlScalar` quotes values that plain YAML would misread.
+
+The front matter carries `title`, `tags`, `folder`, `pinned`, `created` and
+`updated`, and the importer reads all six back. `folder` is there because an
+export that drops it cannot restore the vault it came from: the notes return,
+flattened into the root, and the organisation is gone.
 
 ---
 
@@ -770,19 +949,27 @@ Response codes from `GET /api/share/:token`:
 
 ### Upload (`POST /api/images`)
 
-1. Read `file` from multipart form
-2. Reject if `header.Size > 5 MB`
-3. Read first 512 bytes and call `http.DetectContentType` (sniffs magic bytes, not the client-supplied `Content-Type` header)
-4. Reject if not `image/*` or if detected as `image/svg+xml` (XSS risk)
-5. Seek back to start (`file.Seek(0, io.SeekStart)`)
-6. Generate 16-byte random filename + extension from MIME type
-7. Write to `IMAGES_DIR`
-8. Return `{url: "/api/images/<filename>"}`
+1. Wrap the body in `http.MaxBytesReader` at 5 MB plus a little for the
+   multipart framing. This comes first on purpose: `header.Size` is only known
+   after Go has parsed the whole upload into memory and a temp file, so checking
+   that alone means the disk has already taken whatever was sent. Over the limit
+   is `413`
+2. Read `file` from the multipart form
+3. Reject if `header.Size > 5 MB`
+4. Read first 512 bytes and call `http.DetectContentType` (sniffs magic bytes, not the client-supplied `Content-Type` header)
+5. Reject if not `image/*` or if detected as `image/svg+xml` (XSS risk)
+6. Seek back to start (`file.Seek(0, io.SeekStart)`)
+7. Generate 16-byte random filename + extension from MIME type
+8. Copy through an `io.LimitReader` at the same cap and write to `IMAGES_DIR`
+9. Return `{url: "/api/images/<filename>"}`
+
+`POST /api/notes/import` is bounded the same way, at 20 MB.
 
 ### Serving (`GET /api/images/:filename`)
 
 - Public (no auth) so images embedded in shared notes load without a session
 - `filepath.Base(c.Param("filename"))` strips any directory components before joining with `IMAGES_DIR` — prevents path traversal attacks like `/api/images/../../etc/passwd`
+- The result then has to match `^[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9]{1,8}$`, the shape `Upload` generates. Base alone still lets through names like `.` or `..`, which resolve to a directory, and `c.File` on a directory is a listing rather than a file; anything that is not a plausible upload name is a 404 instead
 - `c.File()` sets appropriate `Content-Type` and handles range requests
 
 ### Storage location
@@ -909,8 +1096,9 @@ builds by hand — one small function rather than a dependency for two calls.
 
 `npm run selftest` launches the real app with `--selftest`, which drives the
 renderer through `window.__greynote_test__` against a running backend: sign in,
-create, edit, save, preview, tick a checkbox, search, provoke a `409` and resolve
-it, visit every screen, paste an image from the clipboard and check the server
+create, edit, save, preview, follow a `[[wiki link]]` to the note it names,
+click every link a note can hold and check none of them moved the window, tick a
+checkbox, search, provoke a `409` and resolve it, visit every screen, paste an image from the clipboard and check the server
 serves the link the editor wrote, set and clear a share expiry, read its own
 share link back through the shared-link view, list this computer's session,
 refuse a password change with the wrong current password, refuse to close the
@@ -1010,16 +1198,77 @@ named, rather than coming back as an opaque 400.
   degrades to no lock when the device has no screen lock configured rather than
   locking the user out of their own notes.
 
+### A session the server cannot confirm
+
+`checkAuth` asks `/api/me` on every start, and what it does with the answer is
+the difference between an offline-first app and one that only looks like it.
+
+A refusal and an unreachable server are not the same answer. The code used to
+treat them alike — one `catch` around the call, `isAuthenticated = false` either
+way — so walking out of Wi-Fi range and reopening the app produced a sign-in
+screen, in front of a Room database full of the user's notes, with no way
+through it until the network came back. A device round found it.
+
+`sessionProbe` reads the three cases apart:
+
+| What came back | What it means |
+|---|---|
+| 2xx naming an account | signed in; the address is remembered for next time |
+| any other status | the server will not have us — signed out, stored cookie discarded |
+| nothing at all | could not ask; if a session cookie for this server is on hand, carry on offline |
+
+The offline case keeps the app usable and says so, with a banner naming the
+account and explaining that changes will upload later. Admin screens stay hidden
+while offline: the last answer said this account was an admin, but nothing has
+confirmed that since.
+
+The banner clears on the next sync that reaches the server. That signal is
+`SyncResult.ok` rather than anything in the status text — a sync with nothing to
+push produces no message at all, so reading the text would leave the banner up
+until the next cold start.
+
+### Changing the server
+
+The server address is one setting with consequences past itself, so both
+offline-capable clients treat it as more than a string swap.
+
+The cached notes belong to the server that filled them. Their ids are its ids:
+a note carried across a switch would not only show the previous library, its id
+would address whatever the new server numbered the same way, so the next edit
+would be pushed onto an unrelated note. Both clients therefore drop their cache
+when the address actually changes, compared in canonical form — a trailing
+slash alone is not a different server, and acting on one would clear the cache
+for nothing.
+
+The desktop client also drops its session cookie, since cookies there are held
+per client rather than per host and would otherwise be sent to whatever address
+was typed next. The Android client's cookie jar is already matched per host, so
+a stored session simply does not apply to the new address; it re-asks the new
+server who it is and shows the sign-in screen accordingly.
+
+Android also says, under the field, which server is live whenever what has been
+typed differs from it. A refused change otherwise leaves the screen showing an
+address the app is not using, with nothing to say so once the message has faded.
+
+The Android client has local writes the desktop does not, and those exist
+nowhere else — the current server never received them, and the next one has no
+idea they exist. A change is refused while any are outstanding, naming the
+count. Syncing clears them; signing out discards them, which is the way through
+when the old server is gone for good.
+
 ## Testing
 
 `backend/*_test.go` drives the real router (`buildRouter`) against a temporary
 SQLite file, with a helper that creates a user and a session cookie, so tests
-exercise middleware, routing and SQL exactly as production does — 92 tests
+exercise middleware, routing and SQL exactly as production does — 169 tests
 covering search indexing across every write path and the LIKE fallback, the
-trash lifecycle and retention sweep, version pruning, image garbage collection,
-tag rename/merge/delete, folder trees and moves, templates and the one-per-day
-journal rule, link resolution, the conflict matrix, list paging, and import
-parsing plus the export→import round trip.
+startup rebuild decision, the trash lifecycle and retention sweep, version
+pruning, image garbage collection, tag rename/merge/delete and the statistics
+that count them, folder trees and moves (wildcards in a folder name included),
+templates and the one-per-day journal rule, link resolution, the conflict
+matrix, stable list paging, the credential rate limiter and the proxy header it
+keys on, session expiry and its sweeper, upload size limits, and import parsing
+plus the export→import round trip.
 
 ```bash
 cd backend && make test     # go test -tags sqlite_fts5 ./...
@@ -1028,8 +1277,8 @@ cd backend && make test     # go test -tags sqlite_fts5 ./...
 Run `go test ./...` without the tag to exercise the no-FTS5 fallback path.
 
 The frontend's pure logic — wiki links, search-snippet rendering, task toggling,
-heading extraction, the toolbar transforms, the version diff and the About
-version line — is covered by 55 Vitest tests:
+heading extraction, the toolbar transforms, the version diff, the unsaved-draft
+store and the About version line — is covered by 72 Vitest tests:
 
 ```bash
 cd frontend && npm test
@@ -1039,8 +1288,9 @@ The desktop client's API layer is tested against a real HTTP server (cookie
 capture and replay, `If-Match`, the 409 body, query building, the plain-language
 network errors, the multipart uploads byte for byte, the share-password header,
 and the account/session/admin routes), alongside its settings/cache store, the
-share-link parser and the pure renderer logic — 52 Vitest tests. Its UI is
-covered by the driven self-test rather than a simulated DOM:
+share-link parser, the server-move check and the renderer's markdown and link
+policy — 75 Vitest tests. The rest of its UI is covered by the driven self-test
+rather than a simulated DOM:
 
 ```bash
 cd electron && npm test && npm run selftest
@@ -1050,11 +1300,13 @@ The Android sync engine is the part most able to lose data, so it is tested
 against a real in-memory Room database and a real HTTP stack (MockWebServer):
 offline creation, push with `If-Match`, conflict capture and both resolutions,
 trashing local-only versus synced notes, pull deleting only what is safe to
-delete, and a failed sync preserving pending work. 45 tests in total, with DAO
-query coverage (search, tag, folder, ordering), share-intent parsing, the
-account/session/admin/sharing calls against MockWebServer, and the small pure
-helpers (share-token extraction, importable file names, expiry stamps, journal
-date arithmetic, snippet splitting).
+delete, an incomplete listing deleting nothing, and a failed sync preserving
+pending work. 83 tests in total, with DAO query coverage (search, tag, folder,
+ordering), share-intent parsing, the account/session/admin/sharing calls against
+MockWebServer, and the small pure helpers (share-token extraction, importable
+file names, expiry stamps, journal date arithmetic, snippet splitting, the
+canonical server URL, the sign-in refusal messages, how a session is read
+when the server cannot be reached, and the wording of a transport failure).
 
 Retrofit validates its annotations when a call is made, not at compile time, so
 `AccountApiTest` is what catches a malformed declaration: closing an account
@@ -1205,11 +1457,15 @@ suite uses, and their counts are exact rather than "at least".
 | Search injection | Query terms are reduced to letters and digits before being handed to FTS5 |
 | Snippet injection | Search matches are marked with control characters, never HTML |
 | Cross-user data | Tag, link, search and trash operations are all scoped by `user_id`; link resolution never crosses users |
+| Credential guessing | Failed sign-ins and share-password checks are counted per caller and per share link; refused with 429 past the budget, checked before the bcrypt comparison |
+| Account enumeration | A sign-in at an unknown address is compared against a decoy hash, so the reply and its cost match a wrong password |
+| Proxy headers | `X-Forwarded-For` is believed only from `TRUSTED_PROXIES`, which is empty by default |
+| Request body size | `MaxBytesReader` caps image and import uploads before Go spools them to disk |
 
 ### Known limitations
 
-- No rate limiting on login (brute-force possible on exposed instances)
-- Images belonging to a purged note are not deleted from disk
+- Images belonging to a purged note are not deleted from disk until the sweeper runs
 - Uploaded images are served without auth — anyone with the direct URL can access them (intentional for shared-note embedding, but means images are not truly private)
-- No HTTPS termination in the container — run behind a reverse proxy (nginx, Caddy) for production exposure
-- Session expiry is checked on request, not proactively; expired rows accumulate until a matching login clears them
+- The backend container speaks plain HTTP — put a TLS-terminating proxy in front of it for anything exposed (the frontend container's nginx serves the web client and proxies `/api`, but does not terminate TLS either)
+- Rate limiting is per process and held in memory, so it resets on restart and does not add up across instances
+- A trusted proxy is trusted completely: if the backend port is reachable from somewhere other than that proxy, a caller there can set `X-Forwarded-For` itself

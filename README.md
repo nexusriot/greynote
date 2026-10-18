@@ -23,7 +23,8 @@ A self-hosted markdown notes app. Write, organise, link, and share notes with fu
 **Search**
 - `GET /api/notes/search` returns bm25-ranked hits with highlighted excerpts
 - Title, body and tags are all indexed; matches are prefix-aware (`deploy` finds `Deployment`)
-- The index is maintained on every create, edit, trash, restore, purge and import
+- The index is maintained on every create, edit, trash, restore, purge and import, in the same transaction as the write
+- Startup checks whether the stored index is still the right shape and still agrees with the notes table; it is rebuilt only when it is not, in one pass rather than note by note
 - If the binary was built without the `sqlite_fts5` tag the server automatically falls back to scanning, so search keeps working (unranked)
 
 **Trash**
@@ -50,7 +51,7 @@ A self-hosted markdown notes app. Write, organise, link, and share notes with fu
 - Journal (`/daily`) — one entry per day, created from the daily template, with date navigation and a list of recent entries
 - Command palette (`Ctrl+K`) — ranked server-side search, jump instantly
 - Tag manager (`/tags`) — rename, merge and remove tags across every note at once
-- Statistics page — total notes, total words, notes-per-month bar chart, tag usage
+- Statistics page — total notes, total words, notes-per-month bar chart, tag usage counted from the same place the tag manager counts it
 
 **Editor**
 - Markdown toolbar: bold, italic, strikethrough, heading, link, inline code, code block, quote, bullet and task list — all editing the markdown you can still see
@@ -62,7 +63,7 @@ A self-hosted markdown notes app. Write, organise, link, and share notes with fu
 
 **Editing**
 - Split edit/preview mode with `Ctrl+E` toggle
-- Auto-save draft to `localStorage` (2 s debounce) — survives accidental tab closes
+- Auto-save draft to `localStorage` (2 s debounce) — survives accidental tab closes; drafts are per account and cleared on sign-out, and one taken before the note changed elsewhere is offered with that said, then meets the ordinary conflict prompt on save
 - Unsaved-changes guard (`beforeunload` prompt)
 - Keyboard shortcuts: `Ctrl+S` save, `Ctrl+E` preview toggle
 - Copy-code button on every code block
@@ -76,10 +77,10 @@ A self-hosted markdown notes app. Write, organise, link, and share notes with fu
 
 **Export and import**
 - Download individual note as `.md` or rendered `.html`
-- Download all notes as a `.zip` archive of `.md` files with YAML front matter (title, tags, pinned, created, updated)
+- Download all notes as a `.zip` archive of `.md` files with YAML front matter (title, tags, folder, pinned, created, updated)
 - Import a single `.md` file or a `.zip` archive of them (20 MB upload, 2 MB per file, 64 MB / 5000 notes per archive); front matter is honoured, a leading `# heading` or the file name is used as a fallback title
 - Import is idempotent: a note whose title and body already exist is skipped, so re-importing the same archive changes nothing
-- Export → import round-trips titles, tags, timestamps and pin state
+- Export → import round-trips titles, tags, folders, timestamps and pin state
 
 **Sharing**
 - Create a public share link (`/share/:token`) — no login required to view
@@ -93,7 +94,8 @@ A self-hosted markdown notes app. Write, organise, link, and share notes with fu
 - Browse the diff or a preview of any version and restore it
 
 **Account & sessions**
-- Change password (current password required)
+- Repeated wrong passwords — at sign-in or on a share link — are refused with `429` and a `Retry-After` once the budget runs out; a correct password clears the count
+- Change password (current password required) — every other session is signed out, so the gesture actually locks another device out
 - Delete account (password-confirmed; cascades all data)
 - Session list with "revoke" per session and "revoke all others"
 
@@ -106,6 +108,7 @@ A self-hosted markdown notes app. Write, organise, link, and share notes with fu
 - Light / dark mode toggle, persisted in `localStorage`
 
 **Desktop client (Electron)**
+- Pointing the app at a different server drops the stored session and the cached notes with it, so one server's token is never offered to the next
 - Three-pane desktop app (`electron/`): folders and tags in the sidebar, note list, editor
 - All HTTP happens in the main process — the renderer is sandboxed, has no Node and never sees the session cookie
 - Editor with live preview, split view, clickable task checkboxes, outline, wiki links, backlinks, version diff and share-link management
@@ -126,7 +129,8 @@ A self-hosted markdown notes app. Write, organise, link, and share notes with fu
 - Share sheet target: send text from any app straight into a new note
 - Home-screen widget with one-tap "new note" and "today's journal"
 - Optional app lock using biometrics or the device PIN
-- Configurable server URL (defaults to `http://10.0.2.2:38080`, the emulator's host loopback)
+- Works with no connection: a signed-in device opens straight into its notes and says it is offline, rather than asking for a password it cannot check
+- Configurable server URL (defaults to `http://10.0.2.2:38080`, the emulator's host loopback); changing it clears the notes cached from the previous server and returns to the sign-in screen
 - Session cookie persisted across launches
 
 ## Tech stack
@@ -200,11 +204,17 @@ scripts/package-deb.sh server              # or desktop, or all
 scripts/e2e.sh                             # KEEP_STACK=1 leaves it up to poke at
 ```
 
-`VERSION` at the root names the release. Every artifact is stamped with it —
-the file names, both `.deb` control files, the Android `versionName`, the two
-`package.json` files, and the server binary itself, which reports it at startup
-and on `GET /api/version`. Bumping a release means editing `VERSION` (and
-`versionCode` in `android/app/build.gradle.kts`, which only ever goes up).
+`VERSION` at the root names the release, and everything built through the
+`Makefile` reads it from there: the artifact file names, both `.deb` control
+files, and the server binary itself, which reports it at startup and on
+`GET /api/version`. `docker-compose.yml` passes it as a build arg, so
+`make docker` stamps the image and a bare `docker compose build` leaves the
+server calling itself `dev`.
+
+Four places hold the number rather than deriving it, and a release edits all of
+them: `VERSION`, `frontend/package.json`, `electron/package.json`, and
+`versionName` in `android/app/build.gradle.kts` — alongside `versionCode` in
+the same file, which is a separate integer that only ever goes up.
 
 ### Packages
 
@@ -312,6 +322,9 @@ All backend configuration is done via environment variables (set in `docker-comp
 | `TRASH_RETENTION_DAYS` | `30` | Days a trashed note is kept before it is purged; `0` keeps trashed notes forever |
 | `MAX_NOTE_VERSIONS` | `50` | Versions kept per note; `0` keeps every version |
 | `IMAGE_GC_GRACE_HOURS` | `168` | How long an unreferenced upload survives before the sweeper removes it; `0` disables the sweep |
+| `LOGIN_RATE_LIMIT` | `10` | Failed password checks one caller may make per window before being refused; `0` turns the limit off |
+| `LOGIN_RATE_WINDOW_MINUTES` | `15` | Length of that window |
+| `TRUSTED_PROXIES` | _(empty)_ | Comma-separated CIDRs or IPs whose `X-Forwarded-For` is believed. Empty trusts nothing — see *Rate limiting and client addresses* |
 | `ADMIN_EMAIL` | _(empty)_ | Bootstrap admin email; both vars must be set or both empty |
 | `ADMIN_PASSWORD` | _(empty)_ | Bootstrap admin password (min 8 chars) |
 
@@ -329,13 +342,52 @@ environment:
   FRONTEND_ORIGIN: "http://localhost:5200"
 ```
 
-## Vite allowedHosts (dev)
+## Rate limiting and client addresses
 
-The Vite dev server inside the container uses `allowedHosts: true` to accept connections from any hostname. To restrict it, edit `frontend/vite.config.js`:
+Signing in and unlocking a password-protected share link both compare a bcrypt
+hash. After `LOGIN_RATE_LIMIT` failures from one caller inside
+`LOGIN_RATE_WINDOW_MINUTES`, further attempts get `429` with a `Retry-After`
+header until the window ends. A correct password clears the count; a share link
+also has a budget of its own, because the token is meant to be passed around and
+guesses at one note can arrive from anywhere. Both surfaces draw on the same
+per-caller budget, so exhausting one does not leave the other open.
 
-```js
-server: { allowedHosts: ["localhost", "my.hostname"] }
-```
+Who "one caller" is depends on `TRUSTED_PROXIES`, and getting it wrong breaks the
+limit in one of two directions:
+
+- **Left empty** (the default), the client address is the socket's own. That is
+  right when the server is reached directly. Put it behind a reverse proxy and
+  every visitor arrives from the proxy's address instead, sharing one budget —
+  ten failures anywhere lock everyone out for the window.
+- **Set to the proxy's network**, `X-Forwarded-For` is believed and each visitor
+  gets their own budget again. `docker-compose.yml` ships
+  `TRUSTED_PROXIES: "172.16.0.0/12"` for exactly this, since the web client is
+  served by an nginx container in front of the backend.
+
+Name only networks you control, and make sure whatever sits in front **sets**
+the header rather than adding to what the visitor sent. The backend reads the
+forwarded list right to left and takes the first address outside
+`TRUSTED_PROXIES`; if every address to the right of a visitor-supplied one is
+trusted, theirs is what the limiter keys on — a fresh budget per guess. The
+bundled `frontend/nginx.conf` uses `proxy_set_header X-Forwarded-For
+$remote_addr`, which replaces the header outright and has no such edge.
+
+The same caution applies to the backend's own published port. The compose file
+publishes `38080` so the desktop and Android clients can reach the API directly,
+and anything that can reach it arrives from inside the trusted range and may set
+the header itself. If nothing needs that port, drop it — both clients work
+against the frontend's port, which proxies `/api` — or bind it to
+`127.0.0.1:38080:8080`.
+
+## The web container
+
+`frontend/Dockerfile` builds the client with `vite build` and serves the result
+with nginx (`frontend/nginx.conf`), which also proxies `/api` and `/health` to
+the backend service and falls back to `index.html` for the app's own routes.
+
+`npm run dev` is for working on the client on your own machine and is not what
+the image runs — a dev server serves its sources, keeps a file-system endpoint
+open, and is not something to put on an address other people can reach.
 
 ## Project layout
 
@@ -343,6 +395,7 @@ server: { allowedHosts: ["localhost", "my.hostname"] }
 greynote/
 ├── Makefile                  # build, test, e2e and packaging entry point
 ├── VERSION                   # stamped into every artifact
+├── ROADMAP.md                # open findings and what is worth building next
 ├── scripts/                  # what the Makefile actually runs
 ├── e2e/                      # hermetic end-to-end suite (Docker)
 ├── backend/
@@ -362,6 +415,8 @@ greynote/
 │   ├── trash.go              # soft delete, restore, purge, retention sweeper
 │   ├── import_handlers.go    # .md / .zip import with YAML front matter
 │   ├── images_handlers.go    # upload + serve
+│   ├── ratelimit.go          # failed-credential limiter (login + share passwords)
+│   ├── sessions_gc.go        # expired-session sweeper
 │   ├── *_test.go             # handler-level tests (run with `make test`)
 │   ├── Makefile
 │   ├── Dockerfile
@@ -376,6 +431,7 @@ greynote/
 │   │   ├── markdown.js        # task toggling, heading extraction, slugs
 │   │   ├── editor.js          # toolbar transforms, list continuation, indent
 │   │   ├── diff.js            # line diff for version history
+│   │   ├── drafts.js          # unsaved editor drafts, per account
 │   │   ├── components/
 │   │   │   ├── CommandPalette.jsx
 │   │   │   ├── Snippet.jsx     # renders highlighted search excerpts
@@ -398,6 +454,7 @@ greynote/
 │   │       ├── Stats.jsx       # statistics page
 │   │       └── AdminUsers.jsx
 │   ├── vite.config.js
+│   ├── nginx.conf            # serves the built bundle, proxies /api
 │   └── Dockerfile
 ├── electron/                 # desktop client
 │   ├── main/                 # window, menus, tray, HTTP client, settings + cache
@@ -469,7 +526,9 @@ The `android/` module is an offline-first Jetpack Compose app over the same REST
 
 - Open the `android/` directory in Android Studio and run on an emulator or device.
 - The default server URL is `http://10.0.2.2:38080` (the Android emulator's alias for the host's `localhost`). Change it on the login screen or in Settings to point at a real deployment.
+- Changing the server clears the local note cache. Those notes are the other server's content and carry its ids, so keeping them would show the wrong library and address the next edit to whichever note the new server numbered the same way. The change is refused while anything is still waiting to sync, naming how many changes that is — they exist nowhere but the device, and the way to get past it is to sync them or to sign out and discard them.
 - Notes live in a local Room database. Reads never touch the network; writes are marked dirty and pushed on the next sync (app start, pull-to-sync from the toolbar, or Settings → Sync now).
+- Opening the app with no connectivity keeps you signed in and shows the notes already on the device, with a banner saying so — a server that cannot be reached is not the same thing as a server that signed you out. Only an actual refusal from the server returns you to the sign-in screen.
 - A push the server rejects with `409` is kept as a conflict rather than being dropped: the note shows a warning badge and the editor offers "keep mine" (re-push, overwriting) or "use theirs".
 - Cleartext HTTP is enabled (`usesCleartextTraffic="true"`) for local development; use HTTPS behind a reverse proxy in production.
 - Everything the server offers is reachable: the journal (any day, with the days that already have an entry), server-side ranked search as a separate screen from the offline list search, signed-in devices, the admin user list, account closure, import and export through the system file picker, share-link expiry, and reading a share link someone sent you.

@@ -96,3 +96,32 @@ func TestEnablingShareRejectsAnUnparsableExpiry(t *testing.T) {
 	env.do(http.MethodPost, "/api/notes/"+itoa(id)+"/share",
 		gin.H{"expiresAt": "next tuesday"}, cookie).expect(http.StatusBadRequest)
 }
+
+// A share link is a door into one note, and trashing the note has to close it.
+// The link keeps its token so re-enabling later gives the same URL, which is
+// exactly why "the note is gone" has to be answered by the read, not by the
+// link's own enabled flag.
+func TestSharedNoteFollowsTheTrash(t *testing.T) {
+	env := newTestEnv(t)
+	_, cookie := env.user("share-trash@example.com")
+
+	id := env.createNote(cookie, "Shared", "the body", "")
+	var out struct {
+		Token string `json:"token"`
+	}
+	env.do(http.MethodPost, "/api/notes/"+itoa(id)+"/share", gin.H{}, cookie).
+		expect(http.StatusOK).decode(&out)
+
+	env.do(http.MethodGet, "/api/share/"+out.Token, nil, nil).expect(http.StatusOK)
+
+	env.do(http.MethodDelete, "/api/notes/"+itoa(id), nil, cookie).expect(http.StatusNoContent)
+	env.do(http.MethodGet, "/api/share/"+out.Token, nil, nil).expect(http.StatusNotFound)
+
+	env.do(http.MethodPost, "/api/notes/"+itoa(id)+"/restore", nil, cookie).expect(http.StatusNoContent)
+	env.do(http.MethodGet, "/api/share/"+out.Token, nil, nil).expect(http.StatusOK)
+
+	// Purged for good, the link cannot come back.
+	env.do(http.MethodDelete, "/api/notes/"+itoa(id), nil, cookie).expect(http.StatusNoContent)
+	env.do(http.MethodDelete, "/api/notes/"+itoa(id)+"/purge", nil, cookie).expect(http.StatusNoContent)
+	env.do(http.MethodGet, "/api/share/"+out.Token, nil, nil).expect(http.StatusNotFound)
+}

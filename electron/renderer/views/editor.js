@@ -4,9 +4,12 @@ import {
     diffLines,
     diffStats,
     extractHeadings,
+    linkAction,
     renderMarkdown,
     taskLineNumbers,
     taskStats,
+    wikiNewHref,
+    wikiNoteHref,
 } from "../lib/markdown.js";
 import { formatStamp, isDirty } from "../lib/state.js";
 
@@ -20,32 +23,30 @@ function preview({ state, actions }) {
 
     const html = renderMarkdown(content, title => {
         const id = index.get(title.toLowerCase());
-        return id ? `gn://note/${id}` : `gn://new/${encodeURIComponent(title)}`;
+        return id ? wikiNoteHref(id) : wikiNewHref(title);
     });
 
     const container = h("div.md");
     container.innerHTML = html;
 
+    // Every link is handled here, including the ones nothing is done with: the
+    // browser's default action for a link inside an Electron window is to
+    // navigate the app away from itself.
     for (const anchor of container.querySelectorAll("a[href]")) {
-        const href = anchor.getAttribute("href");
-        if (href.startsWith("gn://note/")) {
-            anchor.addEventListener("click", event => {
-                event.preventDefault();
-                actions.openNote(Number(href.slice("gn://note/".length)));
-            });
-        } else if (href.startsWith("gn://new/")) {
+        const action = linkAction(anchor.getAttribute("href"));
+        if (action.kind === "anchor") continue;
+
+        if (action.kind === "new") {
             anchor.classList.add("wiki-missing");
             anchor.title = "This note does not exist yet — click to create it";
-            anchor.addEventListener("click", event => {
-                event.preventDefault();
-                actions.newNote(decodeURIComponent(href.slice("gn://new/".length)));
-            });
-        } else if (/^https?:/i.test(href)) {
-            anchor.addEventListener("click", event => {
-                event.preventDefault();
-                window.greynote.desktop.openExternal(href);
-            });
         }
+
+        anchor.addEventListener("click", event => {
+            event.preventDefault();
+            if (action.kind === "note") actions.openNote(action.value);
+            else if (action.kind === "new") actions.newNote(action.value);
+            else if (action.kind === "external") window.greynote.desktop.openExternal(action.value);
+        });
     }
 
     // marked renders task checkboxes without their source position, so they are

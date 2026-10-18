@@ -2,7 +2,9 @@ package main
 
 import (
 	"database/sql"
+	"log"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -20,6 +22,14 @@ const (
 // to LIKE scanning, which is correct but slower and unranked.
 var ftsEnabled bool
 
+// metaSearchIndexVersion records which build of the index the stored one is.
+const metaSearchIndexVersion = "search_index_version"
+
+// searchIndexVersion is bumped whenever the index's shape, its tokenizer or
+// what goes into it changes. A stored version that does not match this one is
+// what makes the next start rebuild.
+const searchIndexVersion = "1"
+
 func initSearch(db *sql.DB) error {
 	_, err := db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(title, content, tags, tokenize='unicode61')`)
 	if err != nil {
@@ -28,35 +38,79 @@ func initSearch(db *sql.DB) error {
 	}
 	ftsEnabled = true
 
-	// Self-heal: rows whose note is gone or trashed (an older build could leave
-	// them behind when a user was deleted) must not linger in the index.
-	if _, err := db.Exec(`
-		DELETE FROM notes_fts
-		WHERE rowid NOT IN (SELECT id FROM notes WHERE deleted_at IS NULL)`); err != nil {
-		return err
-	}
-
-	rows, err := db.Query(`
-		SELECT id FROM notes
-		WHERE deleted_at IS NULL AND id NOT IN (SELECT rowid FROM notes_fts)`)
+	current, err := searchIndexIsCurrent(db)
 	if err != nil {
 		return err
 	}
-	ids := []int64{}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
+	if current {
+		return nil
 	}
-	rows.Close()
+	return rebuildSearchIndex(db)
+}
 
-	for _, id := range ids {
-		if err := reindexNote(db, id); err != nil {
+// searchIndexIsCurrent reports whether the stored index can be used as it is.
+//
+// Two things have to hold. The index must have been built by this version of
+// the code — a changed tokenizer or a new indexed column makes what is stored
+// the wrong shape, however complete it looks. And it must still agree with the
+// notes table on how much is in it, which is the part that catches an index
+// left half-written by an older build or by a crash.
+//
+// Comparing counts is deliberately coarse. Every write that touches a note now
+// updates its index row in the same transaction, so the index cannot drift from
+// the text while the server is running; what this is for is the state a
+// database arrives in, and for that a count is enough and costs one statement
+// instead of a row-by-row comparison.
+func searchIndexIsCurrent(db *sql.DB) (bool, error) {
+	version, err := metaGet(db, metaSearchIndexVersion)
+	if err != nil {
+		return false, err
+	}
+	if version != searchIndexVersion {
+		return false, nil
+	}
+
+	var live, indexed int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL`).Scan(&live); err != nil {
+		return false, err
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM notes_fts`).Scan(&indexed); err != nil {
+		return false, err
+	}
+	if live != indexed {
+		log.Printf("search index holds %d of %d live notes — rebuilding", indexed, live)
+		return false, nil
+	}
+	return true, nil
+}
+
+// rebuildSearchIndex fills the index from the notes table in one transaction.
+//
+// Two statements rather than three per note: the old loop reindexed each note
+// on its own, which on a freshly imported library meant thousands of separate
+// writes before the server would answer its first request.
+func rebuildSearchIndex(db *sql.DB) error {
+	start := time.Now()
+	var indexed int64
+
+	if err := withTx(db, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM notes_fts`); err != nil {
 			return err
 		}
+		res, err := tx.Exec(`
+			INSERT INTO notes_fts(rowid, title, content, tags)
+			SELECT id, title, content, tags FROM notes WHERE deleted_at IS NULL`)
+		if err != nil {
+			return err
+		}
+		indexed, _ = res.RowsAffected()
+		return metaSet(tx, metaSearchIndexVersion, searchIndexVersion)
+	}); err != nil {
+		return err
+	}
+
+	if indexed > 0 {
+		log.Printf("search index built: %d note(s) in %s", indexed, time.Since(start).Round(time.Millisecond))
 	}
 	return nil
 }
@@ -161,7 +215,7 @@ func searchNotesFTS(db *sql.DB, userID int64, terms []string, limit int) ([]sear
 		       snippet(notes_fts, 1, ?, ?, '…', 14)
 		FROM notes_fts JOIN notes ON notes.id = notes_fts.rowid
 		WHERE notes_fts MATCH ? AND notes.user_id = ? AND notes.deleted_at IS NULL
-		ORDER BY bm25(notes_fts, 10.0, 1.0, 5.0)
+		ORDER BY bm25(notes_fts, 10.0, 1.0, 5.0), notes.id DESC
 		LIMIT ?`,
 		HighlightStart, HighlightEnd, ftsQuery(terms), userID, limit)
 	if err != nil {
@@ -196,7 +250,7 @@ func searchNotesLike(db *sql.DB, userID int64, terms []string, limit int) ([]sea
 	rows, err := db.Query(`
 		SELECT id, title, content, tags, is_pinned, created_at, updated_at
 		FROM notes WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY is_pinned DESC, updated_at DESC LIMIT ?`, args...)
+		ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}

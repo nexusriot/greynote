@@ -8,6 +8,8 @@ import { apiFetch } from "../api";
 import { wikiLinkIndex } from "../wikilinks";
 import { taskStats, toggleTaskAtLine } from "../markdown";
 import { applyToolbarAction, continueList, indentSelection } from "../editor";
+import { clearDraft, draftStatus, readDraft, writeDraft } from "../drafts";
+import { useAuth } from "../auth";
 
 // ── Tags pill input ────────────────────────────────────────────────────────────
 function TagsInput({ value, onChange }) {
@@ -244,6 +246,10 @@ function ConflictBanner({ current, onKeepMine, onUseTheirs }) {
 export default function NoteEdit() {
     const { id } = useParams();
     const nav = useNavigate();
+    // Drafts live in localStorage, which belongs to the browser rather than to
+    // the session, so every key is scoped to the account that wrote it.
+    const { me } = useAuth();
+    const userId = me?.userId;
 
     const [note, setNote] = useState(null);
     const [saved, setSaved] = useState(true);
@@ -286,23 +292,34 @@ export default function NoteEdit() {
         setErr("");
         try {
             const n = await apiFetch(`/api/notes/${id}`);
-            const draftKey = `greynote-draft-${id}`;
-            try {
-                const raw = localStorage.getItem(draftKey);
-                if (raw) {
-                    const draft = JSON.parse(raw);
-                    if (draft.updatedAt > n.updatedAt && confirm("You have an unsaved draft. Restore it?")) {
-                        setNote({ ...n, title: draft.title, content: draft.content, tags: draft.tags });
-                        setSaved(false);
-                        setPreview(false);
-                        setShareUrl(n.shareUrl || "");
-                        setShareHasPassword(n.sharePasswordSet || false);
-                        setShareExpiresAt(n.shareExpiresAt ? n.shareExpiresAt.slice(0, 10) : "");
-                        return;
-                    }
-                    localStorage.removeItem(draftKey);
+            const draft = readDraft(userId, id);
+            const status = draftStatus(draft, n);
+
+            if (status !== "none") {
+                const question = status === "diverged"
+                    ? "You have an unsaved draft of this note, and the note has also changed somewhere else since. Restore your draft? Saving it will ask you which copy to keep."
+                    : "You have an unsaved draft. Restore it?";
+
+                if (confirm(question)) {
+                    // A diverged draft keeps the version it was taken from, so
+                    // the first save meets the ordinary conflict check instead
+                    // of silently overwriting the other copy.
+                    setNote({
+                        ...n,
+                        title: draft.title,
+                        content: draft.content,
+                        tags: draft.tags,
+                        updatedAt: status === "diverged" ? draft.baseUpdatedAt : n.updatedAt,
+                    });
+                    setSaved(false);
+                    setPreview(false);
+                    setShareUrl(n.shareUrl || "");
+                    setShareHasPassword(n.sharePasswordSet || false);
+                    setShareExpiresAt(n.shareExpiresAt ? n.shareExpiresAt.slice(0, 10) : "");
+                    return;
                 }
-            } catch {}
+            }
+            clearDraft(userId, id);
             setNote(n);
             setShareUrl(n.shareUrl || "");
             setShareHasPassword(n.sharePasswordSet || false);
@@ -350,7 +367,7 @@ export default function NoteEdit() {
             setNote(n => ({ ...n, updatedAt: res?.updatedAt || n.updatedAt }));
             setSaved(true);
             setConflict(null);
-            try { localStorage.removeItem(`greynote-draft-${id}`); } catch {}
+            clearDraft(userId, id);
             loadLinks();
         } catch (e) {
             if (e.status === 409) {
@@ -359,7 +376,7 @@ export default function NoteEdit() {
             }
             setErr(e.message);
         }
-    }, [id, loadLinks]);
+    }, [id, loadLinks, userId]);
 
     const save = useCallback(
         (options) => saveNote(note, options),
@@ -371,7 +388,7 @@ export default function NoteEdit() {
         setNote(n => ({ ...n, ...conflict }));
         setSaved(true);
         setConflict(null);
-        try { localStorage.removeItem(`greynote-draft-${id}`); } catch {}
+        clearDraft(userId, id);
     }
 
     // ── Delete ──────────────────────────────────────────────────────────────────
@@ -380,14 +397,14 @@ export default function NoteEdit() {
         setErr("");
         try {
             await apiFetch(`/api/notes/${id}`, { method: "DELETE" });
-            try { localStorage.removeItem(`greynote-draft-${id}`); } catch {}
+            clearDraft(userId, id);
             nav("/");
         } catch (e) { setErr(e.message); }
     }
 
     function goBack() {
         if (!saved && !confirm("Leave without saving? Your changes will be lost.")) return;
-        try { if (!saved) localStorage.removeItem(`greynote-draft-${id}`); } catch {}
+        if (!saved) clearDraft(userId, id);
         nav("/");
     }
 
@@ -610,18 +627,17 @@ export default function NoteEdit() {
     }
 
     // ── Auto-save draft ─────────────────────────────────────────────────────────
+    // The note version the editor is working from is stored with the draft.
+    // That, not the time of writing, is what says later whether the draft is
+    // still work on the current copy — the browser's clock has no bearing on
+    // it and need not agree with the server's.
     useEffect(() => {
         if (!note || saved) return;
         const timer = setTimeout(() => {
-            try {
-                localStorage.setItem(`greynote-draft-${id}`, JSON.stringify({
-                    title: note.title, content: note.content, tags: note.tags,
-                    updatedAt: new Date().toISOString(),
-                }));
-            } catch {}
+            writeDraft(userId, id, note, note.updatedAt);
         }, 2000);
         return () => clearTimeout(timer);
-    }, [note?.title, note?.content, note?.tags, saved, id]);
+    }, [note?.title, note?.content, note?.tags, note?.updatedAt, saved, id, userId]);
 
     // ── Keyboard shortcuts ──────────────────────────────────────────────────────
     useEffect(() => {

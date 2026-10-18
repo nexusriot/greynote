@@ -12,7 +12,16 @@ import (
 )
 
 func openDB(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite3", path+"?_foreign_keys=on&_busy_timeout=5000")
+	// WAL lets readers run while a write is in flight, which is what a notes
+	// server spends its time doing; without it every list request can block on
+	// one save. NORMAL synchronous is the pairing WAL is designed for.
+	// _txlock=immediate takes the write lock when a transaction opens instead of
+	// when it first writes. A deferred transaction that reads and then writes
+	// cannot be made to wait — SQLite fails it outright rather than risk a
+	// deadlock — so without this a save that loses the race returns an error
+	// instead of queueing behind the one that won.
+	db, err := sql.Open("sqlite3", path+
+		"?_foreign_keys=on&_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
@@ -98,6 +107,10 @@ func migrate(db *sql.DB) error {
 			UNIQUE(user_id, name),
 			FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 		);`,
+		`CREATE TABLE IF NOT EXISTS meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);`,
 		`CREATE TABLE IF NOT EXISTS note_links (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			source_id INTEGER NOT NULL,
@@ -154,6 +167,23 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	return backfillLinks(db)
+}
+
+// metaGet reads one bookkeeping value, returning "" when it has never been set.
+func metaGet(ex execer, key string) (string, error) {
+	var value string
+	err := ex.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&value)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return value, err
+}
+
+func metaSet(ex execer, key, value string) error {
+	_, err := ex.Exec(
+		`INSERT INTO meta(key, value) VALUES(?,?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
 }
 
 func addColumnIfMissing(db *sql.DB, table, col, def string) error {
@@ -283,6 +313,26 @@ func randomTokenURLSafe(nBytes int) (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// withTx runs fn in one transaction.
+//
+// Several of the derived-state helpers are a delete followed by an insert —
+// refreshing a note's search-index row, its tags, its links. Each statement is
+// atomic on its own, but the pair is not: two saves of the same note on two
+// connections can interleave their deletes and inserts, and the second insert
+// then collides with the row the first one already put back. Running the pair
+// in a transaction is what makes it a unit.
+func withTx(db *sql.DB, fn func(tx *sql.Tx) error) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
 
 // execer is satisfied by both *sql.DB and *sql.Tx so helpers can run inside or

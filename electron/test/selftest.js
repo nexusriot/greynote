@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { clipboard, nativeImage } = require("electron");
+const { clipboard, nativeImage, shell } = require("electron");
 
 /**
  * Drives the real app in a real Electron window against a real backend, then
@@ -128,7 +128,86 @@ async function run({ app, window, store, api }) {
     });
     await shot("03-preview");
 
+    // Wiki links are the one preview feature whose whole job is the href, and
+    // an href is exactly what a sanitiser strips when it does not recognise the
+    // scheme. Rendering alone proves nothing here: the link has to still be a
+    // link, and clicking it has to open the note it names.
+    let wikiTargetId = null;
+    // Unique per run: wiki links resolve by title, and a leftover note of the
+    // same name from an earlier run would be the one the link points at.
+    const wikiTitle = `Wiki target ${Date.now()}`;
+    await step("follows a [[wiki link]] in the preview", async () => {
+        const target = await api.createNote({ title: wikiTitle, content: "The note being linked to." });
+        wikiTargetId = target.id;
+
+        await act("editDraft", { content: `# Heading\n\n- [ ] a task\n\nSee [[${wikiTitle}]] and [[Nothing here yet]].` });
+        await act("save");
+        await settle(900);
+        await act("setPreview", true);
+        await settle(900);
+
+        const links = await js(`JSON.stringify([...document.querySelectorAll('.md a')].map(a => a.getAttribute('href')))`);
+        const hrefs = JSON.parse(links);
+        if (hrefs.length < 2) throw new Error(`the preview rendered ${hrefs.length} links, want 2`);
+        if (hrefs.some(h => !h)) throw new Error("a wiki link lost its href to the sanitiser");
+
+        const missing = await js(`document.querySelectorAll('.md a.wiki-missing').length`);
+        if (missing !== 1) throw new Error(`${missing} links marked as not-yet-created, want 1`);
+
+        await js(`[...document.querySelectorAll('.md a')].find(a => a.textContent.includes(${JSON.stringify(wikiTitle)})).click()`);
+        await settle(1200);
+        const current = await state();
+        if (current.note?.id !== wikiTargetId) {
+            throw new Error(`clicking the wiki link opened ${current.note?.id}, want ${wikiTargetId}`);
+        }
+    });
+
+    await step("never lets a link navigate the app away", async () => {
+        // Anything that is not a wiki link or http(s) keeps the browser's own
+        // behaviour unless the preview intercepts it, and in an Electron window
+        // that behaviour is to navigate the app window itself — carrying the
+        // preload bridge to whatever loads next.
+        await act("openNote", createdId);
+        await settle(900);
+        await act("editDraft", { content: "[a](//evil.example/p) [b](elsewhere.html) [c](ftp://h/f) [d](mailto:x@y) [e](https://example.com/x)" });
+        await act("setPreview", true);
+        await settle(900);
+
+        // Stubbed in the main process, where shell.openExternal actually lives.
+        // The renderer cannot be used for this: contextBridge freezes the
+        // bridge object, so assigning over window.greynote.desktop.openExternal
+        // silently does nothing and the real browser launches.
+        const realOpenExternal = shell.openExternal;
+        const opened = [];
+        shell.openExternal = url => { opened.push(url); return Promise.resolve(); };
+        let before, after, links;
+        try {
+            before = await js("location.href");
+            links = await js("document.querySelectorAll('.md a').length");
+            await js(`[...document.querySelectorAll('.md a')].forEach(a => a.click())`);
+            await settle(800);
+            after = await js("location.href");
+        } finally {
+            shell.openExternal = realOpenExternal;
+        }
+
+        if (links !== 5) throw new Error(`the preview kept ${links} of 5 links`);
+        if (before !== after) throw new Error(`a link in a note navigated the app window to ${after}`);
+        if (opened.length !== 1 || opened[0] !== "https://example.com/x") {
+            throw new Error(`external links sent out: ${JSON.stringify(opened)}, want only the https one`);
+        }
+
+        // Put the note back and save it: leaving the draft dirty makes the next
+        // step's openNote raise the unsaved-changes dialog, which is modal and
+        // has nobody to answer it.
+        await act("editDraft", { content: "# Heading\n\n- [ ] a task\n\nBody from the desktop client." });
+        await act("save");
+        await settle(900);
+    });
+
     await step("ticks a task from the preview", async () => {
+        await act("setPreview", true);
+        await settle(600);
         await js("document.querySelector('.md input[type=checkbox]').click()");
         await settle(900);
         const stored = await api.getNote(createdId);
@@ -341,6 +420,10 @@ async function run({ app, window, store, api }) {
     });
 
     await step("leaves the server as it found it", async () => {
+        if (wikiTargetId) {
+            await api.deleteNote(wikiTargetId).catch(() => {});
+            await api.purgeNote(wikiTargetId).catch(() => {});
+        }
         // Repeated runs must not pile up notes on whatever server is being used.
         const { notes } = await api.listNotes({ limit: 200 });
         for (const note of notes.filter(note => note.title === "Desktop self-test")) {

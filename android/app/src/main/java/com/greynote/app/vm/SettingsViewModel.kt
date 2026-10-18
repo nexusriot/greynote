@@ -32,6 +32,17 @@ data class SettingsState(
     val skippedImports: List<String> = emptyList(),
     /** Set once the account is gone, so the screen can show the login again. */
     val accountClosed: Boolean = false,
+    /** Set once the app points at a different server, for the same reason. */
+    val serverChanged: Boolean = false,
+    /**
+     * The address the app is actually talking to.
+     *
+     * Separate from [serverUrl], which is whatever is in the text field: a
+     * change that was typed but refused — because something has not synced yet
+     * — would otherwise leave the screen showing an address the app is not
+     * using, with nothing to say so once the message has gone.
+     */
+    val activeServerUrl: String = "",
 )
 
 class SettingsViewModel : ViewModel() {
@@ -40,6 +51,7 @@ class SettingsViewModel : ViewModel() {
     private val _state = MutableStateFlow(
         SettingsState(
             serverUrl = prefs.serverUrl,
+            activeServerUrl = prefs.serverUrl,
             appLock = prefs.appLockEnabled,
             syncOnOpen = prefs.syncOnOpen,
             lastSyncAt = prefs.lastSyncAt,
@@ -50,14 +62,46 @@ class SettingsViewModel : ViewModel() {
     fun setServerUrl(value: String) = _state.update { it.copy(serverUrl = value) }
 
     fun saveServerUrl() {
-        val url = _state.value.serverUrl.trim()
-        if (url.isEmpty()) {
+        val next = normalizeServerUrl(_state.value.serverUrl)
+        if (next.isEmpty()) {
             _state.update { it.copy(error = "The server URL cannot be empty") }
             return
         }
-        prefs.serverUrl = url
-        ApiClient.setBaseUrl(url)
-        _state.update { it.copy(message = "Server URL saved") }
+        if (next == normalizeServerUrl(prefs.serverUrl)) {
+            ApiClient.setBaseUrl(next)
+            _state.update { it.copy(serverUrl = next, activeServerUrl = next, message = "Server URL saved") }
+            return
+        }
+
+        viewModelScope.launch {
+            // Unsynced work lives nowhere but this device: the current server
+            // never received it, and the next one has no idea it exists.
+            val pending = runCatching { Graph.repository.pendingCount() }.getOrDefault(0)
+            if (pending > 0) {
+                _state.update { it.copy(error = unsyncedServerChangeMessage(pending)) }
+                return@launch
+            }
+
+            prefs.serverUrl = next
+            ApiClient.setBaseUrl(next)
+            // The cached notes belong to the server that filled them, ids and
+            // all; carried over, they would show the old library and the next
+            // edit would be addressed to whatever the new server numbered the
+            // same way.
+            runCatching { Graph.repository.clearCache() }
+            prefs.lastSyncAt = ""
+
+            _state.update {
+                it.copy(
+                    serverUrl = next,
+                    activeServerUrl = next,
+                    lastSyncAt = "",
+                    message = "Server changed — the notes cached from the old one were cleared",
+                    serverVersion = "",
+                    serverChanged = true,
+                )
+            }
+        }
     }
 
     fun setAppLock(enabled: Boolean) {
@@ -103,7 +147,7 @@ class SettingsViewModel : ViewModel() {
                     _state.update { it.copy(busy = false, error = "Could not change the password (${res.code()})") }
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(busy = false, error = e.message ?: "This needs a connection") }
+                _state.update { it.copy(busy = false, error = friendlyNetworkError(e.message)) }
             }
         }
     }
@@ -154,7 +198,7 @@ class SettingsViewModel : ViewModel() {
                     _state.update { it.copy(busy = false, error = serverMessage(res) ?: "The import was refused (${res.code()})") }
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(busy = false, error = e.message ?: "This needs a connection") }
+                _state.update { it.copy(busy = false, error = friendlyNetworkError(e.message)) }
             }
         }
     }
@@ -180,7 +224,7 @@ class SettingsViewModel : ViewModel() {
                     _state.update { it.copy(busy = false, error = "The export failed (${res.code()})") }
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(busy = false, error = e.message ?: "This needs a connection") }
+                _state.update { it.copy(busy = false, error = friendlyNetworkError(e.message)) }
             }
         }
     }
@@ -206,7 +250,7 @@ class SettingsViewModel : ViewModel() {
                     else -> _state.update { it.copy(busy = false, error = "Could not close the account (${res.code()})") }
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(busy = false, error = e.message ?: "This needs a connection") }
+                _state.update { it.copy(busy = false, error = friendlyNetworkError(e.message)) }
             }
         }
     }

@@ -7,6 +7,7 @@ import com.greynote.app.api.model.Note
 import com.greynote.app.api.model.NoteUpsertRequest
 import com.greynote.app.data.db.NoteDao
 import com.greynote.app.data.db.NoteEntity
+import com.greynote.app.vm.friendlyNetworkError
 import kotlinx.coroutines.flow.Flow
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -56,6 +57,9 @@ class NotesRepository(
     fun observeTagStrings(): Flow<List<String>> = dao.observeTagStrings()
 
     suspend fun find(id: Long): NoteEntity? = dao.find(id)
+
+    /** How many local changes have not reached the server yet. */
+    suspend fun pendingCount(): Int = dao.pendingCount()
 
     /** Creates a note locally; it gets a real id on the next successful sync. */
     suspend fun create(title: String = "", content: String = "", tags: String = "", folder: String = ""): Long {
@@ -170,7 +174,7 @@ class NotesRepository(
             return SyncResult(pushed = pushed, pulled = pulled, conflicts = conflicts, adopted = adopted)
         } catch (e: Exception) {
             return SyncResult(
-                pushed = pushed, conflicts = conflicts, error = e.message ?: "Network error", adopted = adopted,
+                pushed = pushed, conflicts = conflicts, error = friendlyNetworkError(e.message), adopted = adopted,
             )
         }
     }
@@ -230,24 +234,40 @@ class NotesRepository(
     private suspend fun pull(): Int {
         val remote = mutableListOf<Note>()
         var offset = 0
+        var reportedTotal: Int? = null
         while (true) {
             val res = api.listNotes(full = 1, limit = PAGE_SIZE, offset = offset)
             if (!res.isSuccessful) throw IllegalStateException("Download failed (${res.code()})")
+            // The server reports the unpaged count in X-Total-Count; the last
+            // page's figure is the one to compare against, since a note saved
+            // between two pages changes it.
+            reportedTotal = res.headers()["X-Total-Count"]?.toIntOrNull()
             val page = res.body() ?: emptyList()
             remote += page
             if (page.size < PAGE_SIZE) break
             offset += PAGE_SIZE
         }
 
+        val seen = mutableSetOf<Long>()
         val rows = mutableListOf<NoteEntity>()
         for (note in remote) {
+            seen += note.id
             val local = dao.find(note.id)
             // Never overwrite something the user changed here but we could not push.
             if (local != null && (local.dirty || local.pendingDelete || local.conflict)) continue
             rows += note.toEntity()
         }
         dao.upsertAll(rows)
-        dropNotesMissingFrom(remote.mapTo(mutableSetOf()) { it.id })
+
+        // Deleting the local copies of notes the listing did not mention is only
+        // safe if the listing was complete. Paging is a sequence of separate
+        // requests: a note saved while they are in flight moves to the front and
+        // can slip past the window, and treating that as "deleted on the server"
+        // wipes it from the device. A count that does not add up means the pages
+        // did not line up, so the sweep waits for the next sync.
+        if (reportedTotal == null || reportedTotal == seen.size) {
+            dropNotesMissingFrom(seen)
+        }
         return remote.size
     }
 

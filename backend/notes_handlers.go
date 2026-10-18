@@ -3,9 +3,9 @@ package main
 import (
 	"archive/zip"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,10 +21,12 @@ type NotesHandlers struct {
 	TrashRetention time.Duration
 	// MaxVersions caps how many history entries a note keeps. Zero keeps all.
 	MaxVersions int
+	// Limiter throttles guesses at a share link's password.
+	Limiter *failureLimiter
 }
 
-func NewNotesHandlers(db *sql.DB, trashRetention time.Duration, maxVersions int) *NotesHandlers {
-	return &NotesHandlers{DB: db, TrashRetention: trashRetention, MaxVersions: maxVersions}
+func NewNotesHandlers(db *sql.DB, trashRetention time.Duration, maxVersions int, limiter *failureLimiter) *NotesHandlers {
+	return &NotesHandlers{DB: db, TrashRetention: trashRetention, MaxVersions: maxVersions, Limiter: limiter}
 }
 
 // GET /api/notes/search?q=&limit= — ranked full-text search over live notes
@@ -95,8 +97,8 @@ func listFilters(c *gin.Context, userID int64) (string, []any) {
 			where += ` AND n.folder = ''`
 		} else if c.Query("recursive") == "1" {
 			// Include everything nested under the folder.
-			where += ` AND (n.folder = ? OR n.folder LIKE ?)`
-			args = append(args, folder, folder+"/%")
+			where += ` AND (n.folder = ? OR n.folder LIKE ? ESCAPE '\')`
+			args = append(args, folder, descendantPattern(folder))
 		} else {
 			where += ` AND n.folder = ?`
 			args = append(args, folder)
@@ -120,7 +122,10 @@ func (h *NotesHandlers) List(c *gin.Context) {
 	}
 
 	query := `SELECT n.id, n.title, n.content, n.tags, n.folder, n.daily_date, n.is_pinned, n.created_at, n.updated_at` +
-		where + ` ORDER BY n.is_pinned DESC, n.updated_at DESC`
+		// n.id breaks ties: without it two notes sharing an updated_at have no
+		// defined order, so paging the list can hand back one of them twice and
+		// never show the other.
+		where + ` ORDER BY n.is_pinned DESC, n.updated_at DESC, n.id DESC`
 
 	limit, offset := paginationParams(c)
 	if limit > 0 {
@@ -201,21 +206,25 @@ func (h *NotesHandlers) createNote(userID int64, req noteUpsertReq, dailyDate st
 	}
 
 	now := nowRFC3339()
-	res, err := h.DB.Exec(
-		`INSERT INTO notes(user_id, title, content, tags, folder, daily_date, is_pinned, created_at, updated_at)
-		 VALUES(?,?,?,?,?,?,?,?,?)`,
-		userID, req.Title, req.Content, req.Tags, normalizeFolder(req.Folder), daily,
-		boolToInt(req.IsPinned), now, now,
-	)
-	if err != nil {
-		return 0, err
-	}
-	id, _ := res.LastInsertId()
+	var id int64
+	err := withTx(h.DB, func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`INSERT INTO notes(user_id, title, content, tags, folder, daily_date, is_pinned, created_at, updated_at)
+			 VALUES(?,?,?,?,?,?,?,?,?)`,
+			userID, req.Title, req.Content, req.Tags, normalizeFolder(req.Folder), daily,
+			boolToInt(req.IsPinned), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ = res.LastInsertId()
 
-	if _, err := setNoteTags(h.DB, userID, id, req.Tags); err != nil {
-		return 0, err
-	}
-	if err := indexNoteGraph(h.DB, userID, id, req.Content); err != nil {
+		if _, err := setNoteTags(tx, userID, id, req.Tags); err != nil {
+			return err
+		}
+		return indexNoteGraph(tx, userID, id, req.Content)
+	})
+	if err != nil {
 		return 0, err
 	}
 	return id, nil
@@ -293,12 +302,37 @@ func (h *NotesHandlers) Update(c *gin.Context) {
 		args = append(args, base)
 	}
 
-	res, err := h.DB.Exec(query, args...)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
-		return
-	}
-	if aff, _ := res.RowsAffected(); aff == 0 {
+	// The row, the version snapshot and everything derived from the note move
+	// together. A save that wrote the note but failed to refresh the search
+	// index would leave the old text findable under the new note; rolled back,
+	// the client sees an error and the note is simply as it was.
+	//
+	// The snapshot is written only once the write is known to have won, so a
+	// rejected save leaves no version behind.
+	err := withTx(h.DB, func(tx *sql.Tx) error {
+		res, err := tx.Exec(query, args...)
+		if err != nil {
+			return err
+		}
+		if aff, _ := res.RowsAffected(); aff == 0 {
+			return errSaveLost
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO note_versions(note_id, title, content, tags, saved_at) VALUES(?,?,?,?,?)`,
+			id, oldTitle, oldContent, oldTags, oldUpdatedAt,
+		); err != nil {
+			return err
+		}
+		if err := pruneNoteVersions(tx, id, h.MaxVersions); err != nil {
+			return err
+		}
+		if _, err := setNoteTags(tx, userID, id, req.Tags); err != nil {
+			return err
+		}
+		return indexNoteGraph(tx, userID, id, req.Content)
+	})
+
+	if errors.Is(err, errSaveLost) {
 		// With a base version the likely cause is that someone else got there
 		// first, which is a conflict rather than a missing note.
 		if base != "" {
@@ -310,29 +344,17 @@ func (h *NotesHandlers) Update(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}
-
-	// Snapshot the state we replaced only once the write is known to have won,
-	// so a rejected save leaves no version behind.
-	_, _ = h.DB.Exec(
-		`INSERT INTO note_versions(note_id, title, content, tags, saved_at) VALUES(?,?,?,?,?)`,
-		id, oldTitle, oldContent, oldTags, oldUpdatedAt,
-	)
-	if err := pruneNoteVersions(h.DB, id, h.MaxVersions); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
-		return
-	}
-
-	if _, err := setNoteTags(h.DB, userID, id, req.Tags); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
-		return
-	}
-	if err := indexNoteGraph(h.DB, userID, id, req.Content); err != nil {
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"updatedAt": updatedAt})
 }
+
+// errSaveLost rolls the save back when the guarded UPDATE matched no row —
+// either the note is gone or a newer save got there first.
+var errSaveLost = errors.New("save matched no row")
 
 // respondConflict answers a save that lost to a newer one, handing back the
 // copy the server holds so the client can offer a choice.
@@ -420,11 +442,12 @@ func (h *NotesHandlers) Delete(c *gin.Context) {
 		return
 	}
 
-	if err := deindexNote(h.DB, id); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
-		return
-	}
-	if err := resolveUserLinks(h.DB, userID); err != nil {
+	if err := withTx(h.DB, func(tx *sql.Tx) error {
+		if err := deindexNote(tx, id); err != nil {
+			return err
+		}
+		return resolveUserLinks(tx, userID)
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 		return
 	}
@@ -621,8 +644,8 @@ func (h *NotesHandlers) ExportZip(c *gin.Context) {
 	userID := getUserID(c)
 
 	rows, err := h.DB.Query(
-		`SELECT title, content, tags, is_pinned, created_at, updated_at
-		 FROM notes WHERE user_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC`, userID,
+		`SELECT title, content, tags, folder, is_pinned, created_at, updated_at
+		 FROM notes WHERE user_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC`, userID,
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
@@ -638,9 +661,9 @@ func (h *NotesHandlers) ExportZip(c *gin.Context) {
 
 	seen := map[string]int{}
 	for rows.Next() {
-		var title, content, tags, createdAt, updatedAt string
+		var title, content, tags, folder, createdAt, updatedAt string
 		var isPinned int
-		if err := rows.Scan(&title, &content, &tags, &isPinned, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&title, &content, &tags, &folder, &isPinned, &createdAt, &updatedAt); err != nil {
 			continue
 		}
 
@@ -658,13 +681,13 @@ func (h *NotesHandlers) ExportZip(c *gin.Context) {
 		if err != nil {
 			continue
 		}
-		fmt.Fprint(w, exportMarkdown(title, content, tags, isPinned == 1, createdAt, updatedAt))
+		fmt.Fprint(w, exportMarkdown(title, content, tags, folder, isPinned == 1, createdAt, updatedAt))
 	}
 }
 
 // exportMarkdown renders a note as a markdown file with YAML front matter, the
 // same shape the importer reads back.
-func exportMarkdown(title, content, tags string, isPinned bool, createdAt, updatedAt string) string {
+func exportMarkdown(title, content, tags, folder string, isPinned bool, createdAt, updatedAt string) string {
 	var b strings.Builder
 	b.WriteString("---\n")
 	fmt.Fprintf(&b, "title: %s\n", yamlScalar(title))
@@ -673,6 +696,11 @@ func exportMarkdown(title, content, tags string, isPinned bool, createdAt, updat
 		for _, t := range tagList {
 			fmt.Fprintf(&b, "  - %s\n", yamlScalar(t))
 		}
+	}
+	// The folder is part of how a library is organised; an export that drops it
+	// cannot restore the vault it came from.
+	if folder != "" {
+		fmt.Fprintf(&b, "folder: %s\n", yamlScalar(folder))
 	}
 	if isPinned {
 		b.WriteString("pinned: true\n")
@@ -709,9 +737,11 @@ func sanitizeFilename(s string) string {
 			b.WriteRune(r)
 		}
 	}
+	// Counted in runes: cutting at a byte offset can land inside a multi-byte
+	// character and leave invalid UTF-8 in the archive's file name.
 	out := strings.TrimSpace(b.String())
-	if len(out) > 100 {
-		out = out[:100]
+	if runes := []rune(out); len(runes) > 100 {
+		out = strings.TrimSpace(string(runes[:100]))
 	}
 	return out
 }
@@ -743,10 +773,19 @@ func (h *NotesHandlers) GetShared(c *gin.Context) {
 			c.JSON(http.StatusUnauthorized, gin.H{"requiresPassword": true})
 			return
 		}
+		// Two budgets, both checked before the bcrypt call: the caller's, shared
+		// with sign-in, and the link's own — a share token is meant to be passed
+		// around, so guesses at one note can arrive from anywhere.
+		keys := []string{credentialKey(c), shareKey(token)}
+		if h.Limiter.refuseIfLimited(c, keys...) {
+			return
+		}
 		if bcrypt.CompareHashAndPassword([]byte(passwordHash.String), []byte(provided)) != nil {
+			h.Limiter.failAll(keys...)
 			c.JSON(http.StatusForbidden, gin.H{"error": "wrong password"})
 			return
 		}
+		h.Limiter.succeedAll(keys...)
 	}
 
 	var n noteDTO
@@ -794,71 +833,118 @@ func (h *NotesHandlers) SetShareExpiry(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+// statsMaxTags caps the tag chart; past twenty bars it reads as noise.
+const statsMaxTags = 20
+
+type tagCount struct {
+	Tag   string `json:"tag"`
+	Count int    `json:"count"`
+}
+
+type monthCount struct {
+	Month string `json:"month"`
+	Count int    `json:"count"`
+}
+
+// topTagsFor counts a user's most-used tags.
+//
+// Counted from note_tags, which is where a note's tags actually live. The
+// notes.tags string beside it is a denormalised copy kept for API responses;
+// counting that instead meant the statistics page and the tag manager each
+// worked it out their own way, and two answers to one question eventually
+// disagree.
+//
+// Ties are broken by name so the chart does not reshuffle between refreshes,
+// and so which tags make the cut at the cap is settled rather than arbitrary.
+func topTagsFor(db *sql.DB, userID int64, limit int) ([]tagCount, error) {
+	rows, err := db.Query(`
+		SELECT t.name, COUNT(*) AS cnt
+		FROM note_tags nt
+		JOIN tags t ON t.id = nt.tag_id
+		JOIN notes n ON n.id = nt.note_id AND n.user_id = t.user_id
+		WHERE t.user_id = ? AND n.deleted_at IS NULL
+		GROUP BY t.id, t.name
+		ORDER BY cnt DESC, t.name ASC
+		LIMIT ?`, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []tagCount{}
+	for rows.Next() {
+		var t tagCount
+		if err := rows.Scan(&t.Tag, &t.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// notesPerMonthFor is the bar chart: how many notes were created each month.
+func notesPerMonthFor(db *sql.DB, userID int64) ([]monthCount, error) {
+	rows, err := db.Query(`
+		SELECT strftime('%Y-%m', created_at) AS month, COUNT(*) AS cnt
+		FROM notes WHERE user_id=? AND deleted_at IS NULL
+		GROUP BY month ORDER BY month ASC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []monthCount{}
+	for rows.Next() {
+		var m monthCount
+		if err := rows.Scan(&m.Month, &m.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// countNotesAndWords walks the live notes once. Words have to be counted in Go
+// — SQLite has no word count — so the bodies are read but never collected.
+func countNotesAndWords(db *sql.DB, userID int64) (notes, words int, err error) {
+	rows, err := db.Query(
+		`SELECT content FROM notes WHERE user_id=? AND deleted_at IS NULL`, userID)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var content string
+		if err := rows.Scan(&content); err != nil {
+			return 0, 0, err
+		}
+		notes++
+		words += len(strings.Fields(content))
+	}
+	return notes, words, rows.Err()
+}
+
 // GET /api/notes/stats
 func (h *NotesHandlers) Stats(c *gin.Context) {
 	userID := getUserID(c)
 
-	var totalNotes int
-	_ = h.DB.QueryRow(`SELECT COUNT(*) FROM notes WHERE user_id=? AND deleted_at IS NULL`, userID).Scan(&totalNotes)
-
-	contentRows, err := h.DB.Query(`SELECT content FROM notes WHERE user_id=? AND deleted_at IS NULL`, userID)
-	totalWords := 0
-	if err == nil {
-		defer contentRows.Close()
-		for contentRows.Next() {
-			var content string
-			if contentRows.Scan(&content) == nil {
-				totalWords += len(strings.Fields(content))
-			}
-		}
+	totalNotes, totalWords, err := countNotesAndWords(h.DB, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+		return
 	}
 
-	tagRows, _ := h.DB.Query(`SELECT tags FROM notes WHERE user_id=? AND deleted_at IS NULL AND tags != ''`, userID)
-	tagCounts := map[string]int{}
-	if tagRows != nil {
-		defer tagRows.Close()
-		for tagRows.Next() {
-			var tags string
-			if tagRows.Scan(&tags) == nil {
-				for _, t := range strings.Split(tags, ",") {
-					if t = strings.TrimSpace(t); t != "" {
-						tagCounts[t]++
-					}
-				}
-			}
-		}
+	topTags, err := topTagsFor(h.DB, userID, statsMaxTags)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+		return
 	}
 
-	type tagCount struct {
-		Tag   string `json:"tag"`
-		Count int    `json:"count"`
-	}
-	topTags := make([]tagCount, 0, len(tagCounts))
-	for t, n := range tagCounts {
-		topTags = append(topTags, tagCount{t, n})
-	}
-	sort.Slice(topTags, func(i, j int) bool { return topTags[i].Count > topTags[j].Count })
-	if len(topTags) > 20 {
-		topTags = topTags[:20]
-	}
-
-	monthRows, _ := h.DB.Query(`
-		SELECT strftime('%Y-%m', created_at) AS month, COUNT(*) AS cnt
-		FROM notes WHERE user_id=? AND deleted_at IS NULL
-		GROUP BY month ORDER BY month ASC`, userID)
-	type monthCount struct {
-		Month string `json:"month"`
-		Count int    `json:"count"`
-	}
-	notesPerMonth := []monthCount{}
-	if monthRows != nil {
-		defer monthRows.Close()
-		for monthRows.Next() {
-			var m monthCount
-			if monthRows.Scan(&m.Month, &m.Count) == nil {
-				notesPerMonth = append(notesPerMonth, m)
-			}
-		}
+	notesPerMonth, err := notesPerMonthFor(h.DB, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{

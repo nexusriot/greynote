@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -250,7 +251,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 }
 
 func TestExportMarkdownQuotesAwkwardTitles(t *testing.T) {
-	md := exportMarkdown(`Title: with "quotes"`, "body", "a,b", true,
+	md := exportMarkdown(`Title: with "quotes"`, "body", "a,b", "Work/Q1", true,
 		"2024-01-01T00:00:00.000Z", "2024-01-02T00:00:00.000Z")
 
 	note, err := parseImportedNote("x.md", md)
@@ -262,6 +263,9 @@ func TestExportMarkdownQuotesAwkwardTitles(t *testing.T) {
 	}
 	if note.Tags != "a,b" || !note.IsPinned {
 		t.Errorf("tags = %q pinned = %v", note.Tags, note.IsPinned)
+	}
+	if note.Folder != "Work/Q1" {
+		t.Errorf("folder = %q", note.Folder)
 	}
 }
 
@@ -288,4 +292,59 @@ func TestImportRejectsOversizedArchiveContents(t *testing.T) {
 	if len(out.Skipped) == 0 {
 		t.Error("oversized archive should report skipped entries")
 	}
+}
+
+// An archive is someone else's file. Entry names are used for a fallback title
+// and nothing else — never to open or write a path — so a name that climbs out
+// of the archive has to be as dull as any other.
+func TestImportIgnoresPathsInEntryNames(t *testing.T) {
+	env := newTestEnv(t)
+	_, cookie := env.user("import-traversal@example.com")
+
+	archive := zipArchive(t, map[string]string{
+		"../../../../etc/escaped.md": "---\ntitle: Climbed out\n---\n\nbody",
+		"/absolute/rooted.md":        "---\ntitle: Rooted\n---\n\nbody",
+		"nested/deeper/untitled.md":  "body with no front matter and no heading",
+		"ordinary.md":                "---\ntitle: Ordinary\nfolder: Kept/Here\n---\n\nbody",
+	})
+
+	var out importResult
+	env.upload("/api/notes/import", "mixed.zip", archive, cookie).expect(http.StatusOK).decode(&out)
+	if out.Imported != 4 {
+		t.Fatalf("imported %d of 4: %+v", out.Imported, out.Skipped)
+	}
+
+	byTitle := map[string]noteDTO{}
+	for _, n := range env.listNotes(cookie, "?full=1") {
+		byTitle[n.Title] = n
+	}
+
+	// The two awkward names are read for their front matter like any other.
+	for _, title := range []string{"Climbed out", "Rooted", "Ordinary"} {
+		if _, ok := byTitle[title]; !ok {
+			t.Errorf("%q did not import", title)
+		}
+	}
+	// A name is only ever a fallback title, and it is the base name at that.
+	if _, ok := byTitle["untitled"]; !ok {
+		t.Errorf("a nested entry should fall back to its base name, got %v", keysOf(byTitle))
+	}
+	if got := byTitle["Ordinary"].Folder; got != "Kept/Here" {
+		t.Errorf("folder = %q, want the one in the front matter", got)
+	}
+	// Nothing in a name reaches the folder column.
+	for title, n := range byTitle {
+		if strings.Contains(n.Folder, "..") || strings.HasPrefix(n.Folder, "/") {
+			t.Errorf("%q landed in folder %q", title, n.Folder)
+		}
+	}
+}
+
+func keysOf(m map[string]noteDTO) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

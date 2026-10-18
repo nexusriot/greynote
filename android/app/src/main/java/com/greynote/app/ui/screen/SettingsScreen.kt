@@ -20,6 +20,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.greynote.app.BuildConfig
 import com.greynote.app.vm.SettingsViewModel
+import com.greynote.app.vm.normalizeServerUrl
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -29,6 +30,7 @@ fun SettingsScreen(
     onOpenUsers: () -> Unit = {},
     onOpenShared: () -> Unit = {},
     onAccountClosed: () -> Unit = {},
+    onServerChanged: () -> Unit = {},
     vm: SettingsViewModel = viewModel(),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -62,6 +64,10 @@ fun SettingsScreen(
 
     LaunchedEffect(Unit) { vm.loadVersions(BuildConfig.VERSION_NAME) }
     LaunchedEffect(state.accountClosed) { if (state.accountClosed) onAccountClosed() }
+    // A different server means a different account and a different library, so
+    // the app goes back to the sign-in screen rather than carrying on as if
+    // nothing had happened.
+    LaunchedEffect(state.serverChanged) { if (state.serverChanged) onServerChanged() }
 
     LaunchedEffect(state.error, state.message) {
         val text = state.error ?: state.message
@@ -96,6 +102,15 @@ fun SettingsScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            // Says which server is live whenever the field has drifted from it,
+            // so a refused change cannot quietly look like a saved one.
+            if (normalizeServerUrl(state.serverUrl) != normalizeServerUrl(state.activeServerUrl)) {
+                Text(
+                    "Not saved — still using ${state.activeServerUrl}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             Button(onClick = vm::saveServerUrl) { Text("Save server URL") }
 
             HorizontalDivider()

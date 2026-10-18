@@ -15,10 +15,13 @@ export default defineConfig({
     define: {
         __APP_VERSION__: JSON.stringify(version),
     },
+    // Development only — the container image builds the bundle and serves it
+    // through nginx. allowedHosts stays off the list on purpose: turning it on
+    // disables the dev server's host check, and a dev server is not something
+    // to expose in the first place.
     server: {
         host: true,
         port: 5173,
-        allowedHosts: true,
         proxy: {
             "/api": apiTarget,
             "/health": apiTarget,

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -31,6 +32,14 @@ type Config struct {
 	ImageGCGrace    time.Duration
 	AdminEmail      string
 	AdminPassword   string
+
+	// LoginRateLimit is how many failed password checks one caller may make
+	// inside LoginRateWindow before it is refused. Zero turns the limit off.
+	LoginRateLimit  int
+	LoginRateWindow time.Duration
+	// TrustedProxies are the networks whose X-Forwarded-For is believed. Empty
+	// means none, and the client address is then the socket's own.
+	TrustedProxies []string
 }
 
 func getenv(key, def string) string {
@@ -74,6 +83,16 @@ func mustLoadConfig() Config {
 		imageGraceHours = 168
 	}
 
+	// 0 disables the limit; a negative value falls back to the default.
+	loginLimit, err := strconv.Atoi(getenv("LOGIN_RATE_LIMIT", "10"))
+	if err != nil || loginLimit < 0 {
+		loginLimit = 10
+	}
+	loginWindow, err := strconv.Atoi(getenv("LOGIN_RATE_WINDOW_MINUTES", "15"))
+	if err != nil || loginWindow <= 0 {
+		loginWindow = 15
+	}
+
 	return Config{
 		Addr:            addr,
 		SQLitePath:      sqlitePath,
@@ -87,7 +106,21 @@ func mustLoadConfig() Config {
 		ImageGCGrace:    time.Duration(imageGraceHours) * time.Hour,
 		AdminEmail:      getenv("ADMIN_EMAIL", ""),
 		AdminPassword:   getenv("ADMIN_PASSWORD", ""),
+		LoginRateLimit:  loginLimit,
+		LoginRateWindow: time.Duration(loginWindow) * time.Minute,
+		TrustedProxies:  splitList(getenv("TRUSTED_PROXIES", "")),
 	}
+}
+
+// splitList reads a comma-separated environment value, dropping blanks.
+func splitList(raw string) []string {
+	out := []string{}
+	for _, part := range strings.Split(raw, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func main() {
@@ -111,10 +144,13 @@ func main() {
 	if !ftsEnabled {
 		log.Printf("FTS5 unavailable — search falls back to scanning (rebuild with -tags sqlite_fts5)")
 	}
+	limiter := newFailureLimiter(cfg.LoginRateLimit, cfg.LoginRateWindow)
+	startLimiterSweeper(limiter)
+	startSessionSweeper(db)
 	startTrashSweeper(db, cfg.TrashRetention)
 	startImageSweeper(db, cfg.ImagesDir, cfg.ImageGCGrace)
 
-	r := buildRouter(db, cfg)
+	r := buildRouter(db, cfg, limiter)
 
 	log.Printf("GreyNote %s listening on %s (sqlite=%s, images=%s)", version, cfg.Addr, cfg.SQLitePath, cfg.ImagesDir)
 	log.Fatal(r.Run(cfg.Addr))
@@ -122,8 +158,15 @@ func main() {
 
 // buildRouter wires every route. Kept separate from main so tests can drive the
 // real router against a temporary database.
-func buildRouter(db *sql.DB, cfg Config) *gin.Engine {
+func buildRouter(db *sql.DB, cfg Config, limiter *failureLimiter) *gin.Engine {
 	r := gin.New()
+	// Gin believes X-Forwarded-For from any peer unless told otherwise, which
+	// would let a caller pick its own identity — and with it, its own rate-limit
+	// budget. Nothing is trusted by default; a deployment behind a proxy names
+	// that proxy's network in TRUSTED_PROXIES.
+	if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		log.Fatalf("TRUSTED_PROXIES: %v", err)
+	}
 	// Route on the raw path so a percent-encoded slash stays inside one path
 	// segment; tag names may contain "/" (nested-tag convention).
 	r.UseRawPath = true
@@ -134,8 +177,8 @@ func buildRouter(db *sql.DB, cfg Config) *gin.Engine {
 	r.GET("/health", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
 	r.GET("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version}) })
 
-	auth := NewAuthHandlers(db, cfg)
-	notes := NewNotesHandlers(db, cfg.TrashRetention, cfg.MaxNoteVersions)
+	auth := NewAuthHandlers(db, cfg, limiter)
+	notes := NewNotesHandlers(db, cfg.TrashRetention, cfg.MaxNoteVersions, limiter)
 	tags := NewTagsHandlers(db)
 	images := NewImagesHandlers(cfg.ImagesDir)
 

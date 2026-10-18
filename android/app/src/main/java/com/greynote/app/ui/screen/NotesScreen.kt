@@ -52,6 +52,13 @@ fun NotesScreen(
 
     LaunchedEffect(authState.loggedOut) { if (authState.loggedOut) onLogout() }
 
+    // A sync that got through proves the server is reachable again, which is
+    // the one thing the offline banner was waiting to hear. Without this it
+    // would keep claiming the app is offline until the next cold start.
+    LaunchedEffect(status.reachedServer) {
+        if (status.reachedServer > 0 && authState.offline) authVm.refreshAuth()
+    }
+
     LaunchedEffect(status.error, status.message) {
         val text = status.error ?: status.message
         if (text != null) {
@@ -124,6 +131,9 @@ fun NotesScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             )
 
+            if (authState.offline) {
+                OfflineBanner(email = authState.email)
+            }
             if (status.pending > 0 || status.conflicts > 0) {
                 PendingBanner(pending = status.pending, conflicts = status.conflicts)
             }
@@ -171,6 +181,28 @@ fun NotesScreen(
                 }
             }
         }
+    }
+}
+
+/**
+ * Shown when the app could not reach the server to confirm the session.
+ *
+ * The notes on the device are readable and editable either way; this says so,
+ * rather than leaving the user wondering why nothing is syncing.
+ */
+@Composable
+private fun OfflineBanner(email: String) {
+    val who = if (email.isBlank()) "this device" else email
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(8.dp),
+    ) {
+        Text(
+            "Working offline as $who — the server could not be reached. Changes upload on the next sync.",
+            Modifier.padding(8.dp),
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }
 

@@ -41,6 +41,10 @@ interface NoteDao {
     @Query("SELECT COUNT(*) FROM notes WHERE dirty = 1 OR pendingDelete = 1")
     fun observePendingCount(): Flow<Int>
 
+    /** The same count, asked once — for decisions rather than for display. */
+    @Query("SELECT COUNT(*) FROM notes WHERE dirty = 1 OR pendingDelete = 1")
+    suspend fun pendingCount(): Int
+
     @Query("SELECT COUNT(*) FROM notes WHERE conflict = 1")
     fun observeConflictCount(): Flow<Int>
 

@@ -501,6 +501,125 @@ class NotesRepositoryTest {
         assertEquals("not sent yet", dao.find(draft)!!.content)
     }
 
+    @Test
+    fun `an incomplete listing does not delete the notes it skipped`() = runTest {
+        // Paging is several requests. A note saved between two of them shifts
+        // the window, and the listing can come back missing one — which is
+        // indistinguishable from "deleted on the server" unless the count is
+        // checked. Deleting on that guess loses a note the server still holds.
+        dao.upsert(serverNote(id = 1, title = "Listed", updatedAt = "v1"))
+        dao.upsert(serverNote(id = 2, title = "Skipped by the paging", updatedAt = "v1"))
+
+        routes = {
+            json("""[{"id":1,"title":"Listed","updatedAt":"v1"}]""")
+                .setHeader("X-Total-Count", "2")
+        }
+        val result = repo.sync()
+
+        assertTrue(result.ok)
+        assertNotNull("a note the listing skipped must survive", dao.find(2))
+        assertNotNull(dao.find(1))
+    }
+
+    @Test
+    fun `a listing that matches the server count still removes what is gone`() = runTest {
+        dao.upsert(serverNote(id = 1, title = "Listed", updatedAt = "v1"))
+        dao.upsert(serverNote(id = 2, title = "Deleted elsewhere", updatedAt = "v1"))
+
+        routes = {
+            json("""[{"id":1,"title":"Listed","updatedAt":"v1"}]""")
+                .setHeader("X-Total-Count", "1")
+        }
+        val result = repo.sync()
+
+        assertTrue(result.ok)
+        assertNull("the server says it has one note, so the other is gone", dao.find(2))
+        assertNotNull(dao.find(1))
+    }
+
+    /**
+     * Changing the server clears the cache, so the count this reports is what
+     * stands between the user and losing work that reached no server at all.
+     */
+    @Test
+    fun `the pending count sees every kind of unsynced change`() = runTest {
+        assertEquals(0, repo.pendingCount())
+
+        dao.upsert(serverNote(id = 1, title = "Synced", updatedAt = "v1"))
+        assertEquals("a note that matches the server is not pending", 0, repo.pendingCount())
+
+        repo.create(title = "Never sent", content = "only here")
+        assertEquals("a note created offline counts", 1, repo.pendingCount())
+
+        repo.save(1, "Edited offline", "body", "", "")
+        assertEquals("an unpushed edit counts", 2, repo.pendingCount())
+
+        dao.upsert(serverNote(id = 2, title = "To delete", updatedAt = "v1"))
+        repo.trash(2)
+        assertEquals("a delete waiting to be pushed counts", 3, repo.pendingCount())
+    }
+
+    @Test
+    fun `the pending count falls back to zero once everything is pushed`() = runTest {
+        dao.upsert(serverNote(id = 1, title = "Note", updatedAt = "v1"))
+        repo.save(1, "Edited", "body", "", "")
+        assertEquals(1, repo.pendingCount())
+
+        routes = { request ->
+            when {
+                request.method == "PUT" -> json("""{"updatedAt":"v2"}""")
+                request.method == "GET" -> json("""[{"id":1,"title":"Edited","content":"body","updatedAt":"v2"}]""")
+                else -> notFound()
+            }
+        }
+        repo.sync()
+
+        assertEquals(0, repo.pendingCount())
+    }
+
+    @Test
+    fun `clearing the cache leaves nothing of the old server behind`() = runTest {
+        dao.upsert(serverNote(id = 1, title = "Theirs", updatedAt = "v1"))
+        dao.upsert(serverNote(id = 2, title = "Also theirs", updatedAt = "v1"))
+
+        repo.clearCache()
+
+        assertNull(dao.find(1))
+        assertNull(dao.find(2))
+        assertEquals(0, repo.pendingCount())
+    }
+
+    /**
+     * A sync with nothing to push still reports success, and that is the only
+     * usable "the server answered" signal: it produces no pushed count and no
+     * message, so anything waiting to hear the server is reachable again — the
+     * offline banner — has to read `ok`, not the text.
+     */
+    @Test
+    fun `a sync with nothing to do still reports that the server answered`() = runTest {
+        dao.upsert(serverNote(id = 1, title = "Already in step", updatedAt = "v1"))
+        routes = { json("""[{"id":1,"title":"Already in step","content":"","updatedAt":"v1"}]""") }
+
+        val result = repo.sync()
+
+        assertTrue("a quiet sync is still a successful one", result.ok)
+        assertNull(result.error)
+        assertEquals(0, result.pushed)
+        assertEquals(0, result.conflicts)
+        assertEquals(1, result.pulled)
+    }
+
+    @Test
+    fun `a sync that cannot reach the server does not report success`() = runTest {
+        dao.upsert(serverNote(id = 1, title = "Note", updatedAt = "v1"))
+        server.shutdown()
+
+        val result = repo.sync()
+
+        assertFalse("an unreachable server is not a successful sync", result.ok)
+        assertNotNull(result.error)
+    }
+
     private fun serverNote(id: Long, title: String, updatedAt: String) =
         com.greynote.app.data.db.NoteEntity(
             id = id,

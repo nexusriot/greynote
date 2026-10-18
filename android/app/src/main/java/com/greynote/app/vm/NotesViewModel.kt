@@ -31,6 +31,12 @@ data class NotesStatus(
     val message: String? = null,
     val pending: Int = 0,
     val conflicts: Int = 0,
+    /**
+     * Counts syncs that reached the server. A message is not a usable signal
+     * for that — a sync with nothing to push says nothing — and whoever is
+     * waiting to hear the server is back needs to be told either way.
+     */
+    val reachedServer: Int = 0,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -87,6 +93,7 @@ class NotesViewModel(
                 it.copy(
                     syncing = false,
                     error = result.error,
+                    reachedServer = if (result.ok) it.reachedServer + 1 else it.reachedServer,
                     message = when {
                         result.error != null -> null
                         result.conflicts > 0 -> "${result.conflicts} note(s) changed on both sides"

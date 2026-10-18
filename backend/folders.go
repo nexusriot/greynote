@@ -56,6 +56,21 @@ func folderAncestors(path string) []string {
 	return out
 }
 
+// likeEscape makes a string safe to use as a literal inside a LIKE pattern.
+// Folder names are user text and may legitimately contain "%" or "_", which
+// LIKE reads as wildcards: without this, renaming "Q1_notes" also drags
+// "Q1Xnotes" along with it.
+func likeEscape(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`)
+	return r.Replace(s)
+}
+
+// descendantPattern matches everything nested under a folder, wildcards in the
+// folder's own name escaped. Pair it with ESCAPE '\' in the query.
+func descendantPattern(folder string) string {
+	return likeEscape(folder) + "/%"
+}
+
 type folderDTO struct {
 	Path string `json:"path"`
 	// Count is the number of notes directly in the folder; Total includes
@@ -116,8 +131,8 @@ func moveFolder(db *sql.DB, userID int64, from, to string) (int64, error) {
 			WHEN folder = ? THEN ?
 			ELSE TRIM(? || SUBSTR(folder, LENGTH(?) + 1), '/')
 		END
-		WHERE user_id = ? AND (folder = ? OR folder LIKE ?)`,
-		from, to, to, from, userID, from, from+"/%")
+		WHERE user_id = ? AND (folder = ? OR folder LIKE ? ESCAPE '\')`,
+		from, to, to, from, userID, from, descendantPattern(from))
 	if err != nil {
 		return 0, err
 	}
@@ -173,8 +188,8 @@ func (h *NotesHandlers) DeleteFolder(c *gin.Context) {
 	// Everything under the folder goes back to the root rather than keeping a
 	// half-path: "delete Work" should not leave a stray "Projects" behind.
 	res, err := h.DB.Exec(
-		`UPDATE notes SET folder = '' WHERE user_id = ? AND (folder = ? OR folder LIKE ?)`,
-		userID, path, path+"/%")
+		`UPDATE notes SET folder = '' WHERE user_id = ? AND (folder = ? OR folder LIKE ? ESCAPE '\')`,
+		userID, path, descendantPattern(path))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "db error"})
 		return
